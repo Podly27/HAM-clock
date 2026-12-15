@@ -5,6 +5,9 @@ from html import unescape
 from typing import NamedTuple
 from urllib.request import Request
 import ast
+from urllib.parse import urlencode
+from urllib.error import HTTPError
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 from fractions import Fraction
 import xml.etree.ElementTree as ET
@@ -28,7 +31,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 9, 0)
+VERSION = (1, 10, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -770,6 +773,202 @@ class ISSFeed:
         return self.prediction
 
 
+SKINS["weather"] = ("Počasí", "#071829", "#10344c", "#85e3ff", "#ffd174", "weather")
+WEATHER_FILE = CONFIG.with_name("weather.json")
+WEATHER_AGENT = "HAM-clock/1.10 github.com/Podly27/HAM-clock"
+
+
+def weather_request(url, headers=None):
+    req = Request(
+        url,
+        headers={
+            "User-Agent": WEATHER_AGENT,
+            "Accept": "application/json",
+            **(headers or {}),
+        },
+    )
+    with urlopen(req, timeout=12) as response:
+        raw = response.read(1500001)
+        if len(raw) > 1500000:
+            raise ValueError("Oversized response")
+        return json.loads(raw), response.headers
+
+
+def search_places(query):
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urlencode(
+        dict(name=query.strip(), count=16, language="cs", format="json")
+    )
+    body, _ = weather_request(url)
+    places = []
+    for p in body.get("results", []):
+        try:
+            lat, lon = round(float(p["latitude"]), 4), round(float(p["longitude"]), 4)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            zone = p["timezone"]
+            ZoneInfo(zone)
+            label = ", ".join(
+                dict.fromkeys(
+                    str(p[k])
+                    for k in ("name", "admin2", "admin1", "country")
+                    if p.get(k)
+                )
+            )
+            places.append(
+                dict(
+                    name=p["name"],
+                    label=label,
+                    cc=p.get("country_code", ""),
+                    lat=lat,
+                    lon=lon,
+                    zone=zone,
+                )
+            )
+        except (ValueError, TypeError, KeyError):
+            continue
+    return places
+
+
+def forecast_hours(body):
+    values = []
+    for entry in body["properties"]["timeseries"]:
+        data = entry["data"]
+        one = data.get("next_1_hours")
+        if not one:
+            continue
+        info = data["instant"]["details"]
+        time = datetime.fromisoformat(entry["time"].replace("Z", "+00:00"))
+        values.append(
+            dict(
+                stamp=time.timestamp(),
+                temp=float(info["air_temperature"]),
+                wind=float(info["wind_speed"]),
+                humidity=float(info["relative_humidity"]),
+                pressure=float(info["air_pressure_at_sea_level"]),
+                rain=float(one["details"]["precipitation_amount"]),
+                symbol=one["summary"]["symbol_code"],
+            )
+        )
+    if not values:
+        raise ValueError("Missing forecast")
+    return values
+
+
+def weather_label(symbol):
+    code = symbol.split("_")[0]
+    for part, label in (
+        ("thunder", "Bouřky"),
+        ("sleet", "Déšť se sněhem"),
+        ("snow", "Sněžení"),
+        ("rainshowers", "Přeháňky"),
+        ("rain", "Déšť"),
+        ("fog", "Mlha"),
+        ("partlycloudy", "Polojasno"),
+        ("cloudy", "Zataženo"),
+        ("fair", "Skoro jasno"),
+        ("clearsky", "Jasno"),
+    ):
+        if part in code:
+            return label
+    return "Předpověď"
+
+
+class Weather:
+    def __init__(self, path=WEATHER_FILE):
+        self.path = path
+        self.place = None
+        self.data = {}
+        self.pending = self.failed = False
+        self.inbox = Queue()
+        self.retry = 0
+        try:
+            saved = json.loads(path.read_text())
+            place = saved["place"]
+            ZoneInfo(place["zone"])
+            if all(k in place for k in ("name", "label", "cc", "lat", "lon")):
+                self.place = place
+                self.data = saved.get("data", {})
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+
+    def write(self, place, data):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(place=place, data=data)))
+        tmp.replace(self.path)
+
+    def choose(self, place):
+        if place != self.place:
+            self.write(place, {})
+            self.place = place
+            self.data = {}
+            self.retry = 0
+            self.failed = False
+
+    def fetch(self, place, cache):
+        try:
+            url = (
+                "https://api.met.no/weatherapi/locationforecast/2.0/compact?"
+                + urlencode({k: f"{place[k]:.4f}" for k in ("lat", "lon")})
+            )
+            headers = (
+                {"If-Modified-Since": cache["modified"]}
+                if cache.get("modified")
+                else {}
+            )
+            try:
+                body, meta = weather_request(url, headers)
+                result = dict(
+                    hours=forecast_hours(body), modified=meta.get("Last-Modified")
+                )
+            except HTTPError as exc:
+                if exc.code != 304 or not cache:
+                    raise
+                meta = exc.headers
+                result = cache.copy()
+            now = datetime.now(timezone.utc).timestamp()
+            expires = (
+                parsedate_to_datetime(meta["Expires"]).timestamp()
+                if meta.get("Expires")
+                else now + 3600
+            )
+            result.update(
+                expires=max(now + 600, expires) + random.uniform(1, 60), checked=now
+            )
+        except Exception as exc:
+            print("MET Norway", exc, file=sys.stderr)
+            result = None
+        self.inbox.put((place, result))
+
+    def poll(self, active):
+        if not self.inbox.empty():
+            place, result = self.inbox.get()
+            self.pending = False
+            if place == self.place:
+                self.failed = result is None
+                if result:
+                    self.data = result
+                    try:
+                        self.write(place, result)
+                    except OSError as exc:
+                        print(exc, file=sys.stderr)
+                else:
+                    self.retry = monotonic() + 600
+        if (
+            active
+            and self.place
+            and not self.pending
+            and monotonic() >= self.retry
+            and datetime.now(timezone.utc).timestamp() >= self.data.get("expires", 0)
+        ):
+            self.pending = True
+            Thread(target=self.fetch, args=(self.place, self.data), daemon=True).start()
+
+    def hours(self, now):
+        stamp = now.timestamp()
+        return [v for v in self.data.get("hours", []) if v["stamp"] + 3600 > stamp][:6]
+
+
 def load_skin(path):
     try:
         key = path.read_text().strip()
@@ -962,6 +1161,7 @@ class Clock:
         self.count, self.slots = load_layout(CONFIG)
         self.callsign = load_callsign(CALL_FILE)
         self.page_start = monotonic()
+        self.weather = Weather()
         self.iss = ISSFeed()
         self.locator = load_locator(LOCATOR)
         self.solar = SolarFeed()
@@ -1321,9 +1521,13 @@ class Clock:
             77,
             "Použít skin",
             (
-                self.edit_locator
-                if self.preview == "iss"
-                else lambda: self.select_skin(self.preview)
+                self.edit_place
+                if self.preview == "weather"
+                else (
+                    self.edit_locator
+                    if self.preview == "iss"
+                    else lambda: self.select_skin(self.preview)
+                )
             ),
             "#146761",
         )
@@ -1908,6 +2112,240 @@ class Clock:
             status = "Data nedostupná" if feed.failed else "Načítám data…"
         self.text(555, 457, status, 16, "#ff977e" if stale else WHITE, 455)
 
+    def edit_place(self):
+        self.place_return = self.screen
+        self.draft = ""
+        self.search_hint = "Zadejte obec bez diakritiky"
+        self.show("place")
+
+    def place_keyboard(self):
+        self.text(362, 150, self.draft or self.search_hint, 25, ACCENT, 700)
+        for row, keys in enumerate(("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM-")):
+            for col, k in enumerate(keys):
+                self.button(
+                    10 + (10 - len(keys)) * 39 + 78 * col,
+                    180 + 57 * row,
+                    78,
+                    57,
+                    k,
+                    lambda key=k: self.place_key(key),
+                )
+        self.button(10, 351, 185, 57, "Vymazat", lambda: self.place_key("clear"))
+        self.button(195, 351, 370, 57, "Mezera", lambda: self.place_key(" "))
+        self.button(565, 351, 225, 57, "Smazat znak", lambda: self.place_key("back"))
+        self.button(10, 410, 323, 66, "Zrušit", lambda: self.show(self.place_return))
+        ready = len(self.draft.strip()) >= 2
+        self.button(
+            333,
+            410,
+            457,
+            66,
+            "Vyhledat" if ready else "Zadejte alespoň 2 znaky",
+            self.find_place if ready else None,
+            "#146761" if ready else TILE,
+        )
+
+    def place_key(self, k):
+        if k == "clear":
+            self.draft = ""
+        elif k == "back":
+            self.draft = self.draft[:-1]
+        elif len(self.draft) < 48:
+            self.draft += k
+        self.draw()
+
+    def find_place(self):
+        query = self.draft.strip()
+        jobs = Queue()
+        self.place_jobs = jobs
+        self.found = []
+        self.page = 0
+        self.search_hint = "Vyhledávám…"
+        self.show("matches")
+
+        def worker():
+            try:
+                jobs.put(search_places(query))
+            except Exception:
+                jobs.put(None)
+
+        def finish():
+            if self.screen != "matches" or self.place_jobs is not jobs:
+                return
+            if jobs.empty():
+                self.root.after(150, finish)
+                return
+            result = jobs.get()
+            self.found = result or []
+            self.search_hint = (
+                "Vyhledávání nedostupné"
+                if result is None
+                else "Žádné výsledky. Zkuste jiný název."
+            )
+            self.draw()
+
+        Thread(target=worker, daemon=True).start()
+        self.root.after(150, finish)
+
+    def place_matches(self):
+        if not self.found:
+            self.text(400, 265, self.search_hint, 24, WHITE, 750)
+        for i, p in enumerate(self.found[self.page : self.page + 4]):
+            self.button(
+                8,
+                124 + i * 70,
+                784,
+                70,
+                p["label"],
+                lambda choice=p: self.choose_place(choice),
+                subtitle=f"{p['lat']:.4f}°, {p['lon']:.4f}°   ·   {p['zone']}",
+            )
+        self.button(8, 406, 280, 70, "Upravit název", lambda: self.show("place"))
+        self.button(
+            288,
+            406,
+            178,
+            70,
+            "Předchozí",
+            lambda: self.place_page(-4) if self.page else None,
+        )
+        self.button(
+            466,
+            406,
+            148,
+            70,
+            "Další",
+            lambda: self.place_page(4) if self.page + 4 < len(self.found) else None,
+        )
+        self.button(614, 406, 178, 70, "Zrušit", lambda: self.show(self.place_return))
+
+    def place_page(self, step):
+        self.page += step
+        self.draw()
+
+    def choose_place(self, p):
+        try:
+            self.weather.choose(p)
+        except OSError:
+            self.notice = "Místo nelze uložit"
+            self.draw()
+            return
+        self.select_skin("weather")
+
+    def sky_icon(self, x, y, size, symbol):
+        def circle(dx, dy, r, color):
+            self.panel.create_oval(
+                *self.xy(x + (dx - r) * size, y + (dy - r) * size),
+                *self.xy(x + (dx + r) * size, y + (dy + r) * size),
+                fill=color,
+                outline="",
+            )
+
+        night = symbol.endswith("_night")
+        if "cloudy" not in symbol or "partly" in symbol:
+            circle(-0.28, -0.23, 0.52, "#cbe8ff" if night else "#ffce67")
+            if night:
+                circle(-0.11, -0.39, 0.43, "#10344c")
+        if "clearsky" not in symbol:
+            for dx, dy, r in (
+                (-0.48, 0.08, 0.32),
+                (-0.08, -0.10, 0.47),
+                (0.39, 0.04, 0.36),
+            ):
+                circle(dx, dy, r, "#c8ebf9")
+            self.box(
+                x - 0.48 * size, y + 0.04 * size, 0.89 * size, 0.36 * size, "#c8ebf9"
+            )
+        if any(s in symbol for s in ("rain", "snow", "sleet")):
+            for i in (-1, 0, 1):
+                circle(i * 0.38, 0.7, 0.095, "white" if "snow" in symbol else "#60bbff")
+
+    def weather_view(self, now):
+        if self.screen == "home":
+            self.hits.append((0, 120, 800, 360, self.edit_place))
+        feed = self.weather
+        place = feed.place
+        hours = feed.hours(now)
+        self.text(
+            143,
+            151,
+            now.astimezone(timezone.utc).strftime("%H:%M:%S UTC"),
+            24,
+            WHITE,
+            264,
+            True,
+        )
+        self.text(
+            532,
+            151,
+            (place["name"] + " · " + place["cc"]) if place else "Počasí",
+            25,
+            ACCENT,
+            492,
+        )
+        if not place or not hours:
+            msg = (
+                "Vyberte místo pro předpověď"
+                if not place
+                else "Předpověď nedostupná" if feed.failed else "Načítám předpověď…"
+            )
+            self.text(400, 288, msg, 28)
+            self.text(
+                400,
+                355,
+                (
+                    "Klepněte pro výběr místa"
+                    if self.screen == "home"
+                    else "Místo vyhledáte po klepnutí na Použít skin"
+                ),
+                19,
+                ACCENT,
+            )
+        else:
+            zone = ZoneInfo(place["zone"])
+            v = hours[0]
+            self.box(14, 183, 376, 125, "#10344c")
+            self.sky_icon(90, 244, 63, v["symbol"])
+            self.text(260, 227, f'{v["temp"]:.1f} °C', 47, WHITE, 226)
+            self.text(260, 279, weather_label(v["symbol"]), 20, ACCENT, 229)
+            for i, (label, val) in enumerate(
+                (
+                    ("Vítr", f'{v["wind"]:.1f} m/s'),
+                    ("Vlhkost", f'{v["humidity"]:.0f} %'),
+                    ("Tlak", f'{v["pressure"]:.0f} hPa'),
+                    ("Srážky za 1 h", f'{v["rain"]:g} mm'),
+                )
+            ):
+                x, y = 490 + 194 * (i % 2), 184 + 64 * (i // 2)
+                self.text(x, y + 13, label, 15, "#9bcade")
+                self.text(x, y + 39, val, 23, WHITE, 180)
+            for i, v in enumerate(hours):
+                x = 77 + 129 * i
+                self.box(x - 62, 318, 124, 111, "#10344c")
+                self.text(
+                    x,
+                    337,
+                    datetime.fromtimestamp(v["stamp"], zone).strftime("%H:%M"),
+                    17,
+                    ACCENT,
+                )
+                self.sky_icon(x, 373, 26, v["symbol"])
+                self.text(x, 411, f'{v["temp"]:.0f}°', 21)
+        self.text(170, 454, "MET Norway  ·  CC BY 4.0", 15, "#a4c7de")
+        if place:
+            stale = feed.failed or now.timestamp() > feed.data.get(
+                "expires", float("inf")
+            )
+            self.text(
+                553,
+                454,
+                ("Starší data   ·   " if stale else "Čas předpovědi   ·   ")
+                + place["zone"],
+                16,
+                "#ffbe75" if stale else ACCENT,
+                450,
+            )
+
     def render_skin(self, key, now):
         title, bg, face, ink, accent, design = SKINS[key]
         utc = localize(now, "UTC")
@@ -1918,6 +2356,9 @@ class Clock:
         for y in (45, 59, 73):
             self.box(736, y, 38, 4, ink)
         self.box(0, 118, 800, 2, ink)
+        if design == "weather":
+            self.weather_view(now)
+            return
         if design == "iss":
             self.iss_view(now)
             return
@@ -2007,6 +2448,10 @@ class Clock:
                 (self.screen == "home" and self.skin in SOLAR_KEYS)
                 or (self.screen == "skins" and self.preview in SOLAR_KEYS)
             )
+            self.weather.poll(
+                (self.screen == "home" and self.skin == "weather")
+                or (self.screen == "skins" and self.preview == "weather")
+            )
             self.iss.poll(
                 (self.screen == "home" and self.skin == "iss")
                 or (self.screen == "skins" and self.preview == "iss")
@@ -2074,6 +2519,10 @@ class Clock:
             self.button(8, 402, 784, 72, "Zpět na mapu", lambda: self.show("map"))
         elif self.screen == "brightness":
             self.brightness_view()
+        elif self.screen == "place":
+            self.place_keyboard()
+        elif self.screen == "matches":
+            self.place_matches()
         elif self.screen == "locator":
             self.locator_view()
         elif self.screen == "callsign":

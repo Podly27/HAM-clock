@@ -329,3 +329,62 @@ class OrbitTests(unittest.TestCase):
         self.assertIsNone(orbit.next_pass(orbit.epoch, "RR99"))
         with self.assertRaises(ValueError):
             clock.ISSOrbit(self.TLE.replace("124.2510", "124.2511"))
+
+
+class WeatherTests(unittest.TestCase):
+    def test_hours(self):
+        details = dict(
+            air_temperature=7.9,
+            wind_speed=4.4,
+            relative_humidity=85.6,
+            air_pressure_at_sea_level=1026.4,
+        )
+        one = dict(
+            summary=dict(symbol_code="cloudy"), details=dict(precipitation_amount=0)
+        )
+        data = dict(instant=dict(details=details), next_1_hours=one)
+        series = [dict(time=f"2026-12-15T{h}:00:00Z", data=data) for h in range(10, 18)]
+        with tempfile.TemporaryDirectory() as d:
+            feed = clock.Weather(Path(d) / "cache")
+            feed.data["hours"] = clock.forecast_hours(
+                {"properties": {"timeseries": series}}
+            )
+            hours = feed.hours(
+                clock.datetime(2026, 12, 15, 11, 30, tzinfo=clock.timezone.utc)
+            )
+            self.assertEqual(len(hours), 6)
+            self.assertEqual(hours[0]["stamp"], feed.data["hours"][1]["stamp"])
+            self.assertEqual(clock.weather_label(hours[0]["symbol"]), "Zataženo")
+
+    def test_place_change_ignores_old_request(self):
+        with tempfile.TemporaryDirectory() as d:
+            feed = clock.Weather(Path(d) / "cache")
+            first = dict(
+                name="Praha",
+                label="Praha",
+                cc="CZ",
+                lat=50,
+                lon=14,
+                zone="Europe/Prague",
+            )
+            other = dict(first, name="Brno", lat=49, lon=16)
+            feed.choose(first)
+            feed.data = {"hours": [1]}
+            feed.choose(other)
+            feed.inbox.put((first, {"hours": [1]}))
+            feed.poll(False)
+            self.assertFalse(feed.data)
+            self.assertEqual(clock.Weather(feed.path).place, other)
+
+    @patch("clock.weather_request", side_effect=OSError("offline"))
+    def test_offline(self, request):
+        with tempfile.TemporaryDirectory() as d:
+            feed = clock.Weather(Path(d) / "cache")
+            feed.place = {"lat": 50.123456, "lon": 14.234567}
+            feed.data = {"hours": [1]}
+            with patch("builtins.print"):
+                feed.fetch(feed.place, feed.data)
+            feed.poll(False)
+            self.assertTrue(feed.failed)
+            self.assertEqual(feed.data["hours"], [1])
+            self.assertIn("lat=50.1235&lon=14.2346", request.call_args.args[0])

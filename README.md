@@ -1,6 +1,6 @@
 # HAM-clock
 
-Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci času zajišťuje systém. Základní hodiny běží offline. Pro aktualizace, cluster a nová data HamQSL a ISS je potřeba internet.
+Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci času zajišťuje systém. Základní hodiny běží offline. Pro aktualizace, cluster a nová data počasí, HamQSL a ISS je potřeba internet.
 
 ![HAM-clock na Raspberry Pi s analogovými hodinami pro New York, UTC a Londýn](docs/analog.png)
 
@@ -36,6 +36,9 @@ Klepnutím na náhled otevřete obrázek v rozlišení 800 × 480. Časy a spoty
   <tr>
     <td align="center"><a href="docs/skins/vhf.png"><img src="docs/skins/vhf.png" width="300" alt="VHF · Aurora"></a><br><b>VHF · Aurora</b></td>
     <td align="center"><a href="docs/skins/iss.png"><img src="docs/skins/iss.png" width="300" alt="ISS · Přelet"></a><br><b>ISS · Přelet</b></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><a href="docs/skins/weather.png"><img src="docs/skins/weather.png" width="300" alt="Počasí pro Prahu"></a><br><b>Počasí</b></td>
   </tr>
 </table>
 
@@ -120,6 +123,14 @@ Pokud máte původní verzi, spusťte v naklonovaném repozitáři `git pull --f
 Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main na GitHubu (Podly27/HAM-clock). Při vyšším čísle VERSION vyzkouší spuštění nové kopie ve skrytém okně, nahradí soubor a znovu spustí pouze hodiny. Bez internetu pokračuje v zobrazování času. Aktualizace důvěřují správci větve main a spouštějí jeho kód s právy uživatele. Místní úpravy instalované kopie se přepíšou.
 
 Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
+
+## Počasí
+
+V nabídce **Vzhled → Skiny → Počasí** klepněte na **Použít skin**. Zadejte alespoň dvě písmena názvu místa bez diakritiky, klepněte na **Vyhledat** a vyberte výsledek podle oblasti, země a souřadnic. Klepnutím na předpověď můžete místo později změnit. **Zrušit** zachová původní volbu.
+
+Horní panel ukazuje čas Raspberry Pi. Předpověď pro právě probíhající hodinu a dalších pět hodin používá časové pásmo vybraného místa. Velké údaje jsou modelovou předpovědí pro první zobrazenou hodinu. Srážky jsou úhrnem za hodinu. Při výpadku připojení se dostupná uložená předpověď označí jako starší. Vybraná obec a poslední údaje zůstávají v `~/.config/ham-clock/weather.json`.
+
+Předpověď včetně ukázky pro Prahu pochází z [MET Norway – Locationforecast](https://api.met.no/weatherapi/locationforecast/2.0/documentation), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Hodiny používají vlastní ikony, české popisy a zaokrouhlené hodnoty. Data se obnovují podle platnosti odpovědi serveru. Zadaný název se při vyhledávání odešle do [Open-Meteo Geocoding](https://open-meteo.com/en/docs/geocoding-api) s daty [GeoNames](https://www.geonames.org/). MET Norway dostává souřadnice zvoleného místa zaokrouhlené na čtyři desetinná místa.
 
 ## Sluneční aktivita a šíření
 
