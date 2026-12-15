@@ -5,6 +5,7 @@ import ast
 import base64
 import json
 import math
+from time import monotonic
 import zlib
 from zoneinfo import ZoneInfo
 import os
@@ -18,7 +19,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 3, 0)
+VERSION = (1, 4, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -138,17 +139,92 @@ def cities():
     return result
 
 
+LIGHT_CONFIG = CONFIG.with_name("brightness.json")
+
+
+class Backlight:
+    def __init__(self, base=Path("/sys/class/backlight"), config=LIGHT_CONFIG):
+        self.config = config
+        self.available = False
+        self.saved = False
+        self.boost_until = 0
+        self.error = ""
+        try:
+            self.path = next(
+                p for p in sorted(base.glob("*/brightness")) if os.access(p, os.W_OK)
+            )
+            self.maximum = int(self.path.with_name("max_brightness").read_text())
+            if self.maximum <= 0:
+                return
+            self.current = int(self.path.read_text())
+        except (StopIteration, OSError, ValueError):
+            return
+        self.available = True
+        self.day = max(5, min(100, round(100 * self.current / self.maximum)))
+        self.night = min(15, self.day)
+        self.mode = 0
+        self.boost = False
+        try:
+            day, night, mode, boost = json.loads(config.read_text())
+            if (
+                all(type(v) is int and 5 <= v <= 100 for v in (day, night))
+                and type(mode) is int
+                and mode in range(3)
+                and type(boost) is bool
+            ):
+                self.day, self.night, self.mode, self.boost = day, night, mode, boost
+                self.saved = True
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def save(self):
+        try:
+            self.config.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config.with_suffix(".tmp")
+            tmp.write_text(json.dumps([self.day, self.night, self.mode, self.boost]))
+            tmp.replace(self.config)
+            self.saved = True
+            if self.error == "Jas nelze uložit":
+                self.error = ""
+        except OSError:
+            self.error = "Jas nelze uložit"
+
+    def apply(self, hour, preview=None):
+        if not self.available or (not self.saved and preview is None):
+            return
+        night = self.mode == 1 or (self.mode == 2 and (hour >= 22 or hour < 7))
+        value = self.night if night else self.day
+        if self.boost and monotonic() < self.boost_until:
+            value = 100
+        if preview is not None:
+            value = preview
+        raw = max(1, round(self.maximum * value / 100))
+        if raw != self.current:
+            try:
+                self.path.write_text(str(raw))
+                self.current = raw
+                self.error = ""
+            except OSError:
+                self.error = "Jas nelze změnit"
+                self.available = False
+
+
 class Clock:
     def __init__(self, root):
         self.root = root
         root.title("HAM-clock")
         root.geometry("800x480")
         root.after(500, lambda: root.attributes("-fullscreen", True))
-        root.bind("<Escape>", lambda event: root.destroy())
+        root.bind("<Escape>", lambda event: self.close())
+        root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<F11>", self.toggle)
         self.panel = tk.Canvas(root, bg=BG, highlightthickness=0)
         self.panel.pack(fill="both", expand=True)
         self.panel.bind("<Configure>", self.resize)
+        self.light = Backlight()
+        self.dragging = None
+        self.panel.bind("<ButtonPress-1>", self.press)
+        self.panel.bind("<B1-Motion>", self.slide)
         self.panel.bind("<ButtonRelease-1>", self.tap)
         self.dialog = self.checking = False
         self.results = Queue()
@@ -204,7 +280,85 @@ class Clock:
         self.box(x + 3, y + 3, w - 6, h - 6, color, action)
         self.text(x + w / 2, y + h / 2, title, 21, ink, w - 20)
 
+    def brightness_view(self):
+        light = self.light
+        if not light.available:
+            self.text(400, 265, light.error or "Ovládání jasu není dostupné", 24)
+        else:
+            for i, label in enumerate(("Den", "Noc", "Auto 22–7 h")):
+                self.button(
+                    10 + i * 260,
+                    126,
+                    260,
+                    65,
+                    label,
+                    lambda v=i: self.set_mode(v),
+                    "#146761" if i == light.mode else "#1b4058",
+                )
+            for key, y, label in (("day", 230, "Den"), ("night", 306, "Noc")):
+                value = getattr(light, key)
+                self.text(69, y, label, 23)
+                self.text(730, y, f"{value} %", 23)
+                x = 145 + (value - 5) * 505 / 95
+                self.box(145, y - 5, 505, 10, "#39576c")
+                self.box(145, y - 5, x - 145, 10, ACCENT)
+                self.panel.create_oval(
+                    *self.xy(x - 18, y - 18),
+                    *self.xy(x + 18, y + 18),
+                    fill=ACCENT,
+                    outline="",
+                )
+            self.button(
+                10,
+                346,
+                780,
+                62,
+                "Zesvětlit na 30 s při dotyku • "
+                + ("Zapnuto" if light.boost else "Vypnuto"),
+                self.toggle_boost,
+                "#146761" if light.boost else "#1b4058",
+            )
+        self.button(10, 410, 780, 66, "Hotovo", self.hide_menu)
+
+    def set_mode(self, mode):
+        self.light.mode = mode
+        self.light.save()
+        self.light.apply(datetime.now().hour)
+        self.draw()
+
+    def toggle_boost(self):
+        self.light.boost = not self.light.boost
+        self.set_mode(self.light.mode)
+
+    def press(self, event):
+        if self.screen != "brightness" or not self.light.available:
+            return
+        y = (event.y - self.top) / self.scale
+        x = (event.x - self.left) / self.scale
+        if 110 <= x <= 685 and 193 <= y <= 343:
+            self.dragging = "day" if y < 268 else "night"
+            self.slide(event)
+
+    def slide(self, event):
+        if not self.dragging:
+            return
+        x = (event.x - self.left) / self.scale
+        value = max(5, min(100, round(5 + (x - 145) * 95 / 505)))
+        setattr(self.light, self.dragging, value)
+        self.light.apply(datetime.now().hour, value)
+        self.draw()
+
     def tap(self, event):
+        if self.dragging:
+            self.slide(event)
+            self.dragging = None
+            self.light.save()
+            self.light.apply(datetime.now().hour)
+            self.draw()
+            return
+        if self.screen != "brightness" and self.light.available and self.light.boost:
+            self.light.boost_until = monotonic() + 30
+            self.light.apply(datetime.now().hour)
         x, y = (event.x - self.left) / self.scale, (event.y - self.top) / self.scale
         for a, b, w, h, action in reversed(self.hits):
             if a <= x < a + w and b <= y < b + h:
@@ -214,6 +368,9 @@ class Clock:
             self.map_select(event)
 
     def show(self, screen):
+        if screen == "brightness":
+            self.light.boost_until = 0
+            self.light.apply(datetime.now().hour)
         self.screen = screen
         self.dialog = screen != "home"
         self.draw()
@@ -246,6 +403,8 @@ class Clock:
 
     def tick(self):
         now = datetime.now().astimezone()
+        if not self.dragging and sys.argv[1:] != ["--check"]:
+            self.light.apply(now.hour)
         if self.screen == "home":
             self.draw()
         else:
@@ -262,7 +421,9 @@ class Clock:
         self.text(
             542,
             81,
-            self.notice or "MÍSTNÍ ČAS   ·   HAM-clock   " + self.version,
+            self.light.error
+            or self.notice
+            or "MÍSTNÍ ČAS   ·   HAM-clock   " + self.version,
             15,
             "#a3bdcf",
             330,
@@ -307,9 +468,12 @@ class Clock:
                     "#146761" if not i else "#1b4058",
                 )
             self.button(8, 402, 784, 72, "Zpět na mapu", lambda: self.show("map"))
+        elif self.screen == "brightness":
+            self.brightness_view()
         elif self.screen == "menu":
             actions = [
                 ("Rozložení", "layout"),
+                ("Jas displeje", "brightness"),
                 ("Aktualizovat", "update"),
                 ("Restartovat", "reboot"),
                 ("Vypnout", "poweroff"),
@@ -319,9 +483,9 @@ class Clock:
             for i, (label, action) in enumerate(actions):
                 self.button(
                     8 + i % 2 * 392,
-                    126 + i // 2 * 116,
-                    392,
-                    116,
+                    126 + i // 2 * 87,
+                    784 if action == "home" else 392,
+                    87,
                     label,
                     (
                         self.manual_update
@@ -520,10 +684,15 @@ class Clock:
                 break
         self.show("nearby")
 
+    def close(self):
+        self.light.boost_until = 0
+        self.light.apply(datetime.now().hour)
+        self.root.destroy()
+
     def confirm(self, action):
         self.hide_menu()
         if action == "close":
-            self.root.destroy()
+            self.close()
             return
         try:
             subprocess.run(["systemctl", action], check=True, timeout=30)

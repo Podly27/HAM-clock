@@ -37,6 +37,16 @@ Klepnutím na libovolné spodní okno otevřete mapu a nastavení daného okna.
 
 Soubor `~/.config/ham-clock/layout.json` uchovává počet oken a nastavení všech osmi pozic, včetně momentálně skrytých. Nastavení přetrvá restart i aktualizaci.
 
+### Jas displeje od verze 1.4.0
+
+Klepněte na horní panel a vyberte **Jas displeje**. Posuvníky **Den** a **Noc** mají rozsah 5 až 100 %. Při tažení vidíte náhled. Po uvolnění se uloží obě hodnoty a použije se jas aktivního režimu.
+
+- **Den** nebo **Noc** ponechá zvolený jas po celý den.
+- **Auto** používá noční jas od 22.00 do 7.00 místního času a denní jas ve zbývající době.
+- **Zesvětlit na 30 s při dotyku** dočasně zvýší jas na 100 %. Otevřením nastavení jasu se zesvětlení zruší.
+
+Při první instalaci se aktuální jas nemění. Volby se ukládají do `~/.config/ham-clock/brightness.json`. Funkce vyžaduje zapisovatelné podsvícení Linuxu v `/sys/class/backlight`. Na ostatních displejích hodiny fungují bez regulace jasu.
+
 ### Další volby hlavní nabídky
 
 - **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí pod datem.

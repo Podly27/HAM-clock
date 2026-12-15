@@ -11,7 +11,7 @@ class ClockTests(unittest.TestCase):
     def test_confirm(self, run):
         view = Mock()
         clock.Clock.confirm(view, "close")
-        view.root.destroy.assert_called_once()
+        view.close.assert_called_once()
         run.assert_not_called()
         for action in ("reboot", "poweroff"):
             run.reset_mock()
@@ -84,3 +84,39 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(clock.localize(now, "America/New_York").hour, hour)
             self.assertEqual(clock.localize(now, "UTC").hour, 12)
             self.assertEqual(clock.localize(now, "Asia/Kathmandu").minute, 45)
+
+
+class BrightnessTests(unittest.TestCase):
+    def test_schedule_and_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            config = base / "brightness.json"
+            device = base / "panel"
+            device.mkdir()
+            path = device / "brightness"
+            path.write_text("197")
+            (device / "max_brightness").write_text("255")
+            light = clock.Backlight(base, config)
+            light.apply(0)
+            self.assertEqual(path.read_text(), "197")
+            light.mode = 2
+            light.day = 100
+            light.night = 5
+            light.boost = True
+            light.save()
+            light = clock.Backlight(base, config)
+            for hour, expected in [(21, 255), (22, 13), (6, 13), (7, 255)]:
+                light.apply(hour)
+                self.assertEqual(int(path.read_text()), expected)
+            light.boost_until = clock.monotonic() + 30
+            light.apply(0)
+            self.assertEqual(path.read_text(), "255")
+            light.boost_until = 0
+            light.apply(0)
+            self.assertEqual(path.read_text(), "13")
+
+    def test_no_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            light = clock.Backlight(Path(folder))
+            light.apply(10)
+            self.assertFalse(light.available)
