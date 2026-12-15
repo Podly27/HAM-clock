@@ -2,6 +2,8 @@
 
 Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci času zajišťuje systém. Aplikace sama nepotřebuje internet.
 
+![HAM-clock na Raspberry Pi s analogovými hodinami pro New York, UTC a Londýn](docs/analog.png)
+
 ## Instalace na Raspberry Pi OS Desktop s labwc
 
 Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spusťte jako uživatel, pod kterým poběží hodiny.
