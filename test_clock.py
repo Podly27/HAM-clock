@@ -269,3 +269,63 @@ class ClusterTests(unittest.TestCase):
         feed.poll(set())
         self.assertIn("TOTA", feed.errors)
         self.assertEqual(feed.rows["TOTA"], ["old"])
+
+
+class SolarTests(unittest.TestCase):
+    XML = b"""<solar><solardata><updated>15 Dec 2026 1126 GMT</updated>
+    <solarflux> 98 </solarflux>
+    <calculatedconditions><band name="30m-20m" time="night">Good</band></calculatedconditions>
+    <calculatedvhfconditions><phenomenon name="E-Skip" location="europe">Band Open</phenomenon></calculatedvhfconditions>
+    </solardata></solar>"""
+
+    def test_solar(self):
+        stamp, data = clock.parse_solar(self.XML)
+        self.assertEqual(stamp.isoformat(), "2026-12-15T11:26:00+00:00")
+        self.assertEqual(data["solarflux"], "98")
+        self.assertEqual(data["30m-20m", "night"], "Good")
+        self.assertEqual(data["E-Skip", "europe"], "Band Open")
+        with self.assertRaises(ValueError):
+            clock.parse_solar(b"<html/>")
+
+    @patch("clock.Thread")
+    def test_cache(self, thread):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache"
+            path.write_bytes(self.XML)
+            feed = clock.SolarFeed(path)
+            feed.poll(True)
+            thread.assert_not_called()
+            feed.due = 0
+            feed.poll(True)
+            feed.poll(True)
+            thread.assert_called_once()
+            feed.inbox.put(None)
+            feed.poll(True)
+            self.assertTrue(feed.failed)
+            self.assertEqual(feed.values["solarflux"], "98")
+
+
+class OrbitTests(unittest.TestCase):
+    TLE = """1 25544U 98067A   26349.19297222  .00005459  00000+0  10397-3 0  9993
+2 25544  51.6314 124.2510 0007076 130.5829 229.5777 15.49880384599816"""
+
+    def test_grid(self):
+        self.assertEqual(clock.maidenhead("jo70"), (50.5, 15))
+        self.assertAlmostEqual(clock.maidenhead("JO70AA")[0], 50 + 1 / 48)
+        self.assertAlmostEqual(clock.maidenhead("JO70AA00")[1], 14 + 1 / 240)
+        for invalid in ("JO7", "SS00", "JO70ZA", "JO70AA1"):
+            with self.assertRaises(ValueError):
+                clock.maidenhead(invalid)
+
+    def test_propagation(self):
+        orbit = clock.ISSOrbit(self.TLE)
+        lat, lon = orbit.subpoint(orbit.epoch + 27000)
+        self.assertAlmostEqual(lat, -40.19354, places=3)
+        self.assertAlmostEqual(lon, 174.87225, places=3)
+        rise, end = orbit.next_pass(orbit.epoch, "JO70")
+        self.assertAlmostEqual(rise, 1797310165.6, delta=1)
+        self.assertTrue(rise < end < rise + 900)
+        self.assertEqual(orbit.next_pass(rise + 30, "JO70")[0], rise + 30)
+        self.assertIsNone(orbit.next_pass(orbit.epoch, "RR99"))
+        with self.assertRaises(ValueError):
+            clock.ISSOrbit(self.TLE.replace("124.2510", "124.2511"))

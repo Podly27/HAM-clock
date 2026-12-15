@@ -1,6 +1,6 @@
 # HAM-clock
 
-Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci času zajišťuje systém. Aplikace sama nepotřebuje internet.
+Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci času zajišťuje systém. Základní hodiny běží offline. Pro aktualizace, cluster a nová data HamQSL a ISS je potřeba internet.
 
 ![HAM-clock na Raspberry Pi s analogovými hodinami pro New York, UTC a Londýn](docs/analog.png)
 
@@ -29,7 +29,17 @@ Klepnutím na náhled otevřete obrázek v rozlišení 800 × 480. Časy a spoty
     <td align="center"><a href="docs/skins/gma.png"><img src="docs/skins/gma.png" width="300" alt="GMA · Hory"></a><br><b>GMA · Hory</b></td>
     <td align="center"><a href="docs/skins/pota.png"><img src="docs/skins/pota.png" width="300" alt="POTA · Parky"></a><br><b>POTA · Parky</b></td>
   </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/solar.png"><img src="docs/skins/solar.png" width="300" alt="Solar · Slunce"></a><br><b>Solar · Slunce</b></td>
+    <td align="center"><a href="docs/skins/hf.png"><img src="docs/skins/hf.png" width="300" alt="HF · Šíření KV"></a><br><b>HF · Šíření KV</b></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/vhf.png"><img src="docs/skins/vhf.png" width="300" alt="VHF · Aurora"></a><br><b>VHF · Aurora</b></td>
+    <td align="center"><a href="docs/skins/iss.png"><img src="docs/skins/iss.png" width="300" alt="ISS · Přelet"></a><br><b>ISS · Přelet</b></td>
+  </tr>
 </table>
+
+Náhledy níže popsaných skinů zachycují stav z 15. prosince 2026. Data o sluneční aktivitě a šíření poskytl N0NBH na [HamQSL](https://www.hamqsl.com/solar.html). Náhled ISS používá ukázkový lokátor JO70 a orbitální data [CelesTrak](https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE).
 
 ## Instalace na Raspberry Pi OS Desktop s labwc
 
@@ -110,6 +120,28 @@ Pokud máte původní verzi, spusťte v naklonovaném repozitáři `git pull --f
 Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main na GitHubu (Podly27/HAM-clock). Při vyšším čísle VERSION vyzkouší spuštění nové kopie ve skrytém okně, nahradí soubor a znovu spustí pouze hodiny. Bez internetu pokračuje v zobrazování času. Aktualizace důvěřují správci větve main a spouštějí jeho kód s právy uživatele. Místní úpravy instalované kopie se přepíšou.
 
 Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
+
+## Sluneční aktivita a šíření
+
+V nabídce **Vzhled → Skiny** najdete tři pohledy na [data HamQSL od Paula Herrmana, N0NBH](https://www.hamqsl.com/solar.html).
+
+- **Solar · Slunce** zobrazuje sluneční tok SFI, počet skvrn, rentgenové záření, rychlost slunečního větru, indexy A a K a údaj Bz.
+- **HF · Šíření KV** porovnává odhad podmínek ve dne a v noci pro čtyři skupiny pásem od 80 do 10 metrů. Nejde o předpověď pro konkrétní místo.
+- **VHF · Aurora** ukazuje stav polární záře na severní polokouli, sporadickou vrstvu E v Evropě a Severní Americe a geomagnetické podmínky. Kresba polární záře je dekorativní.
+
+Všechny tři skiny sdílejí [XML kanál HamQSL](https://www.hamqsl.com/solarxml.php). Hodiny ho načítají při zobrazení skinu či náhledu nejvýše jednou za hodinu. Dole je čas vydání dat v UTC. Pomlčka znamená chybějící hodnotu. Pokud načtení selže nebo jsou údaje starší než čtyři hodiny, zobrazí se upozornění u posledních známých dat.
+
+## ISS · Přelet
+
+1. V nabídce **Vzhled → Skiny** vyberte **ISS · Přelet** a klepněte na **Použít skin**.
+2. Zadejte svůj lokátor Maidenhead o 4, 6 nebo 8 znacích, například JO70 nebo JO70AA. Klávesnice nabízí jen platné znaky pro aktuální pozici.
+3. Potvrďte tlačítkem **Použít ISS**. Dalším klepnutím na mapu můžete lokátor upravit. Ukládá se pouze místně do `~/.config/ham-clock/locator.txt`.
+
+Červený bod označuje vypočtenou polohu ISS, žlutý střed vašeho lokátoru. Tmavší tečky ukazují uplynulých 45 minut dráhy, světlé následujících 45 minut. Hodiny hledají příští průchod nad geometrickým obzorem během 24 hodin. Ukazují odpočet a čas začátku v místním čase systému a UTC. Během přeletu ukazují zbývající čas do západu ISS. Výpočet nebere v úvahu kopce, budovy ani osvětlení stanice. Přelet tedy nemusí být viditelný pouhým okem.
+
+Hodiny získávají orbitální elementy TLE pro NORAD 25544 z [CelesTrak](https://celestrak.org/NORAD/documentation/gp-data-formats.php) se záložním zdrojem [AMSAT](https://www.amsat.org/tle/current/nasabare.txt). Kontrolují je po čtyřech hodinách při zobrazení skinu či náhledu. Po neúspěchu zkusí stažení znovu za 15 minut. U dat starších než jeden den zobrazí upozornění a po třech dnech přestanou zobrazovat odhad. Pro přesnost je důležitý správně nastavený systémový čas.
+
+Výpočty probíhají na Raspberry Pi pomocí kódu [python-sgp4 2.27](https://pypi.org/project/sgp4/2.27/) od Brandona Rhodese. Licence MIT je součástí clock.py. Mapový podklad pochází z Natural Earth. Žádné další balíčky se neinstalují.
 
 ## Outdoor cluster
 

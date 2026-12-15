@@ -5,6 +5,9 @@ from html import unescape
 from typing import NamedTuple
 from urllib.request import Request
 import ast
+from types import SimpleNamespace
+from fractions import Fraction
+import xml.etree.ElementTree as ET
 import colorsys
 import random
 import re
@@ -25,7 +28,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 8, 0)
+VERSION = (1, 9, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -472,6 +475,301 @@ for key, title, sky, ink, accent in (
     SKINS[key] = (title, "#07121c", sky, ink, accent, "cluster")
 
 
+SOLAR_URL = "https://www.hamqsl.com/solarxml.php"
+SOLAR_KEYS = ("solar", "hf", "vhf")
+SKINS.update(
+    {
+        "solar": (
+            "Solar · Slunce",
+            "#170e17",
+            "#38202a",
+            "#ffd385",
+            "#ff9066",
+            "solar",
+        ),
+        "hf": ("HF · Šíření KV", "#071922", "#102e40", "#70e6f4", "#ffd77b", "solar"),
+        "vhf": ("VHF · Aurora", "#100f25", "#242045", "#8cefd3", "#d4b8ff", "solar"),
+    }
+)
+
+
+def parse_solar(raw):
+    if len(raw) > 65536 or b"<!DOCTYPE" in raw.upper():
+        raise ValueError("Invalid solar XML")
+    root = ET.fromstring(raw).find("solardata")
+    if root is None:
+        raise ValueError("Missing solardata")
+    updated = root.findtext("updated", "").strip()
+    match = re.fullmatch(
+        r"(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d\d):?(\d\d)\s+(?:GMT|UTC)", updated
+    )
+    if not match:
+        raise ValueError("Unknown solar timestamp")
+    day, month, year, hour, minute = match.groups()
+    months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+    stamp = datetime(
+        int(year),
+        months.index(month.lower()) + 1,
+        int(day),
+        int(hour),
+        int(minute),
+        tzinfo=timezone.utc,
+    )
+    values = {e.tag: (e.text or "").strip()[:28] for e in root if not len(e)}
+    for e in root.findall("calculatedconditions/band"):
+        values[e.get("name"), e.get("time")] = (e.text or "").strip()[:28]
+    for e in root.findall("calculatedvhfconditions/phenomenon"):
+        values[e.get("name"), e.get("location")] = (e.text or "").strip()[:28]
+    if not any(v for k, v in values.items() if k not in ("updated", "source")):
+        raise ValueError("Empty solar data")
+    return stamp, values
+
+
+class SolarFeed:
+    def __init__(self, path=CONFIG.with_name("hamqsl.xml")):
+        self.path = path
+        self.stamp = None
+        self.values = {}
+        self.pending = self.failed = False
+        self.inbox = Queue()
+        self.due = 0
+        try:
+            self.stamp, self.values = parse_solar(path.read_bytes())
+            age = datetime.now(timezone.utc).timestamp() - path.stat().st_mtime
+            if 0 <= age < 3600:
+                self.due = monotonic() + 3600 - age
+        except (OSError, ValueError, ET.ParseError):
+            pass
+
+    def fetch(self):
+        try:
+            req = Request(
+                SOLAR_URL,
+                headers={
+                    "User-Agent": "HAM-clock/1.9 (+https://github.com/Podly27/HAM-clock)"
+                },
+            )
+            with urlopen(req, timeout=12) as response:
+                raw = response.read(65537)
+            result = parse_solar(raw)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(self.path)
+            except OSError as error:
+                print(error, file=sys.stderr)
+        except Exception as error:
+            print("HamQSL", error, file=sys.stderr)
+            result = None
+        self.inbox.put(result)
+
+    def poll(self, active):
+        if not self.inbox.empty():
+            result = self.inbox.get()
+            self.pending = False
+            self.failed = result is None
+            if result:
+                self.stamp, self.values = result
+        if active and not self.pending and monotonic() >= self.due:
+            self.pending = True
+            self.due = monotonic() + 3600
+            Thread(target=self.fetch, daemon=True).start()
+
+
+SKINS["iss"] = ("ISS · Přelet", "#061524", "#112c44", "#84e8ff", "#ffc56d", "iss")
+LOCATOR = CONFIG.with_name("locator.txt")
+ISS_SOURCES = (
+    "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE",
+    "https://www.amsat.org/tle/current/nasabare.txt",
+)
+
+
+def maidenhead(code):
+    code = code.strip().upper()
+    if not re.fullmatch(r"[A-R]{2}[0-9]{2}(?:[A-X]{2}(?:[0-9]{2})?)?", code):
+        raise ValueError("Invalid locator")
+    lon, lat = -180, -90
+    for i, step in enumerate((10, 1, 1 / 24, 1 / 240)[: len(code) // 2]):
+        start = ord("A" if i % 2 == 0 else "0")
+        lon += 2 * step * (ord(code[i * 2]) - start)
+        lat += step * (ord(code[i * 2 + 1]) - start)
+    return lat + step / 2, lon + step
+
+
+def load_locator(path):
+    try:
+        code = path.read_text().strip().upper()
+        maidenhead(code)
+        return code
+    except (OSError, ValueError):
+        return ""
+
+
+class ISSOrbit:
+    def __init__(self, body):
+        lines = body.splitlines()
+        for a, b in zip(lines, lines[1:]):
+            if a.startswith("1 25544") and b.startswith("2 25544"):
+                break
+        else:
+            raise ValueError("ISS not found")
+        for line in (a, b):
+            if len(line) < 69 or sum(
+                int(c) if c.isdigit() else int(c == "-") for c in line[:68]
+            ) % 10 != int(line[68]):
+                raise ValueError("Invalid TLE checksum")
+        self.tle = a + "\n" + b + "\n"
+        self.epoch = (
+            datetime(2000 + int(a[18:20]), 1, 1, tzinfo=timezone.utc).timestamp()
+            + (float(a[20:32]) - 1) * 86400
+        )
+        drag = float(a[53] + "." + a[54:59] + "e" + a[59:61])
+        mean_motion = float(b[52:63])
+        if not 14 < mean_motion < 17:
+            raise ValueError("ISS mean motion")
+        self.sat = SimpleNamespace()
+        sgp4init(
+            getgravconst("wgs72"),
+            "i",
+            "25544",
+            self.epoch / 86400 + 7306,
+            drag,
+            0.0,
+            0.0,
+            float("0." + b[26:33]),
+            math.radians(float(b[34:42])),
+            math.radians(float(b[8:16])),
+            math.radians(float(b[43:51])),
+            mean_motion * math.pi / 720,
+            math.radians(float(b[17:25])),
+            self.sat,
+        )
+        self.position(self.epoch)
+
+    def position(self, stamp):
+        (x, y, z), _ = sgp4(self.sat, (stamp - self.epoch) / 60)
+        if self.sat.error:
+            raise ValueError("SGP4 error")
+        theta = gstime(2440587.5 + stamp / 86400)
+        return x * cos(theta) + y * sin(theta), y * cos(theta) - x * sin(theta), z
+
+    def subpoint(self, stamp):
+        x, y, z = self.position(stamp)
+        radius = math.hypot(x, y)
+        lat = atan2(z, radius)
+        for _ in range(4):
+            lat = atan2(
+                z
+                + 6378.137
+                * 0.00669438
+                * sin(lat)
+                / sqrt(1 - 0.00669438 * sin(lat) ** 2),
+                radius,
+            )
+        return math.degrees(lat), math.degrees(atan2(y, x))
+
+    def next_pass(self, stamp, code):
+        lat, lon = map(math.radians, maidenhead(code))
+        n = 6378.137 / sqrt(1 - 0.00669438 * sin(lat) ** 2)
+        ux, uy, uz = cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat)
+
+        def above(t):
+            x, y, z = self.position(t)
+            return (x - n * ux) * ux + (y - n * uy) * uy + (
+                z - n * (1 - 0.00669438) * uz
+            ) * uz > 0
+
+        # Search for a rise and the following set at geometric elevation 0°.
+        def crossing(start, limit, target):
+            lo = start
+            while lo < limit:
+                hi = lo + 20
+                if above(hi) == target:
+                    for _ in range(6):
+                        mid = (hi + lo) / 2
+                        if above(mid) == target:
+                            hi = mid
+                        else:
+                            lo = mid
+                    return hi
+                lo = hi
+            return None
+
+        rise = stamp if above(stamp) else crossing(stamp, stamp + 86400, True)
+        if rise is None:
+            return None
+        end = crossing(rise, rise + 1200, False)
+        return (rise, end) if end else None
+
+
+class ISSFeed:
+    def __init__(self, path=CONFIG.with_name("iss.tle")):
+        self.path = path
+        self.orbit = None
+        self.pending = False
+        self.inbox = Queue()
+        self.due = 0
+        self.prediction = None
+        self.refresh = 0
+        self.last_code = None
+        try:
+            self.orbit = ISSOrbit(path.read_text())
+            age = datetime.now(timezone.utc).timestamp() - path.stat().st_mtime
+            if 0 <= age < 14400:
+                self.due = monotonic() + 14400 - age
+        except (OSError, ValueError):
+            pass
+
+    def fetch(self):
+        for url in ISS_SOURCES:
+            try:
+                with urlopen(url, timeout=12) as response:
+                    orbit = ISSOrbit(response.read(1000000).decode("ascii"))
+                if (
+                    abs(datetime.now(timezone.utc).timestamp() - orbit.epoch)
+                    > 3 * 86400
+                ):
+                    raise ValueError("Old ISS elements")
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = self.path.with_suffix(".tmp")
+                    tmp.write_text(orbit.tle)
+                    tmp.replace(self.path)
+                except OSError as error:
+                    print(error, file=sys.stderr)
+                self.inbox.put(orbit)
+                return
+            except Exception as error:
+                print("ISS", error, file=sys.stderr)
+        self.inbox.put(None)
+
+    def poll(self, active):
+        if not self.inbox.empty():
+            orbit = self.inbox.get()
+            self.pending = False
+            if orbit:
+                self.orbit = orbit
+                self.refresh = 0
+            else:
+                self.due = monotonic() + 900
+        if active and not self.pending and monotonic() >= self.due:
+            self.due = monotonic() + 14400
+            self.pending = True
+            Thread(target=self.fetch, daemon=True).start()
+
+    def predict(self, stamp, code):
+        if (
+            self.last_code != code
+            or stamp >= self.refresh
+            or stamp < self.refresh - 86400
+        ):
+            self.prediction = self.orbit.next_pass(stamp, code)
+            self.last_code = code
+            self.refresh = self.prediction[1] if self.prediction else stamp + 600
+        return self.prediction
+
+
 def load_skin(path):
     try:
         key = path.read_text().strip()
@@ -664,6 +962,9 @@ class Clock:
         self.count, self.slots = load_layout(CONFIG)
         self.callsign = load_callsign(CALL_FILE)
         self.page_start = monotonic()
+        self.iss = ISSFeed()
+        self.locator = load_locator(LOCATOR)
+        self.solar = SolarFeed()
         self.cluster = Cluster()
         self.filters = load_filter(FILTER_FILE)
         self.flags = {}
@@ -1019,7 +1320,11 @@ class Clock:
             342,
             77,
             "Použít skin",
-            lambda: self.select_skin(self.preview),
+            (
+                self.edit_locator
+                if self.preview == "iss"
+                else lambda: self.select_skin(self.preview)
+            ),
             "#146761",
         )
 
@@ -1295,6 +1600,314 @@ class Clock:
                     w - 16,
                 )
 
+    def edit_locator(self):
+        self.locator_return = self.screen
+        self.draft = self.locator
+        self.show("locator")
+
+    def save_locator(self):
+        try:
+            maidenhead(self.draft)
+        except ValueError:
+            return
+        try:
+            LOCATOR.parent.mkdir(parents=True, exist_ok=True)
+            tmp = LOCATOR.with_suffix(".tmp")
+            tmp.write_text(self.draft)
+            tmp.replace(LOCATOR)
+        except OSError:
+            self.notice = "Lokátor nelze uložit"
+            self.draw()
+            return
+        self.locator = self.draft
+        self.select_skin("iss")
+
+    def locator_view(self):
+        size = len(self.draft)
+        self.text(219, 149, "Lokátor  ·  4, 6 nebo 8 znaků", 21)
+        self.text(590, 149, self.draft + "_" * (8 - size), 29, ACCENT, 360, True)
+        rows = ("1234567890", "ABCDEFGHI", "JKLMNOPQR", "STUVWX")
+        valid = (
+            "ABCDEFGHIJKLMNOPQR"
+            if size < 2
+            else (
+                "0123456789"
+                if size in (2, 3, 6, 7)
+                else "ABCDEFGHIJKLMNOPQRSTUVWX" if size < 6 else ""
+            )
+        )
+        for row, keys in enumerate(rows):
+            for col, k in enumerate(keys):
+                enabled = k in valid
+                self.button(
+                    10 + 78 * col,
+                    180 + 57 * row,
+                    78,
+                    57,
+                    k,
+                    (lambda key=k: self.type_call(key)) if enabled else None,
+                    "#1b4058" if enabled else "#10202c",
+                    WHITE if enabled else "#536375",
+                )
+        self.button(10, 408, 170, 68, "Zrušit", lambda: self.show(self.locator_return))
+        self.button(180, 408, 180, 68, "Vymazat", lambda: self.type_call("clear"))
+        self.button(360, 408, 180, 68, "Smazat znak", lambda: self.type_call("back"))
+        self.button(
+            540,
+            408,
+            250,
+            68,
+            "Použít ISS",
+            self.save_locator,
+            "#146761" if size in (4, 6, 8) else TILE,
+        )
+
+    def iss_view(self, now):
+        if self.screen == "home":
+            self.hits.append((0, 120, 800, 360, self.edit_locator))
+        if getattr(self, "iss_scale", None) != self.scale:
+            self.iss_scale = self.scale
+            ratio = Fraction(self.scale).limit_denominator(10)
+            picture = tk.PhotoImage(data=ORBIT_MAP, format="gif")
+            self.orbit_image = picture
+            if ratio != 1:
+                src = picture
+                # Upscale one axis at a time to limit peak memory on the Pi.
+                factor = max(1, ratio.numerator)
+                src = src.zoom(factor, 1).subsample(ratio.denominator, 1)
+                self.orbit_image = src.zoom(1, factor).subsample(1, ratio.denominator)
+        self.panel.create_image(*self.xy(400, 228), image=self.orbit_image)
+
+        def project(coords):
+            lat, lon = coords
+            return 400 + lon * self.orbit_image.width() / (
+                360 * self.scale
+            ), 228 - lat * self.orbit_image.height() / (180 * self.scale)
+
+        def dot(x, y, r, color):
+            self.panel.create_oval(
+                *self.xy(x - r, y - r), *self.xy(x + r, y + r), fill=color, outline=""
+            )
+
+        stamp = now.timestamp()
+        orbit = self.iss.orbit
+        utc = localize(now, "UTC")
+        self.text(124, 371, utc.strftime("%H:%M:%S"), 40, WHITE, 220, True)
+        self.text(124, 412, "UTC   ·   " + (self.locator or "ISS"), 18, ACCENT, 233)
+        if self.locator:
+            x, y = project(maidenhead(self.locator))
+            dot(x, y, 7, BG)
+            dot(x, y, 5, "#ffc56d")
+        if not orbit or abs(orbit.epoch - stamp) > 3 * 86400:
+            self.text(
+                518,
+                385,
+                "Načítám dráhu ISS…" if self.iss.pending else "Dráha ISS nedostupná",
+                22,
+                WHITE,
+                485,
+            )
+            self.text(400, 456, "Klepnutím na mapu změníte lokátor", 16, ACCENT)
+            return
+        for offset in range(-2700, 2701, 60):
+            x, y = project(orbit.subpoint(stamp + offset))
+            dot(x, y, 2, "#94ecff" if offset > 0 else "#547caa")
+        x, y = project(orbit.subpoint(stamp))
+        dot(x, y, 9, BG)
+        dot(x, y, 6, "#ff786e")
+        self.text(x + 26 if x < 755 else x - 26, y, "ISS", 16, WHITE)
+        if self.locator:
+            times = self.iss.predict(stamp, self.locator)
+            if times:
+                rise, end = times
+                active = rise <= stamp
+                target = end if active else rise
+                event = datetime.fromtimestamp(target, timezone.utc)
+                remaining = max(0, int(target - stamp))
+                countdown = (
+                    f"{remaining//3600:02}:{remaining//60%60:02}:{remaining%60:02}"
+                )
+                label = (
+                    "ISS nad obzorem  ·  konec za " if active else "Další přelet za "
+                )
+                self.text(522, 365, label + countdown, 22, ACCENT, 511)
+                self.text(
+                    522,
+                    407,
+                    event.astimezone().strftime("%d. %m.  %H:%M:%S místní")
+                    + "   /   "
+                    + event.strftime("%H:%M:%S UTC"),
+                    19,
+                    WHITE,
+                    521,
+                )
+            else:
+                self.text(522, 385, "Bez přeletu v příštích 24 h", 22, WHITE, 495)
+        else:
+            self.text(522, 385, "Pro výpočet zadejte lokátor", 21, ACCENT, 498)
+        epoch = datetime.fromtimestamp(orbit.epoch, timezone.utc)
+        self.text(
+            400,
+            458,
+            "ISS   ·   TLE "
+            + epoch.strftime("%d. %m. %H:%M UTC")
+            + "     /     "
+            + ("Starší data" if stamp - orbit.epoch > 86400 else "SGP4")
+            + "     /     Lokátor: klepněte na mapu",
+            15,
+            "#acc6db",
+            770,
+        )
+
+    def solar_view(self, key, now, face, ink, accent):
+        feed = self.solar
+
+        def value(k):
+            raw = feed.values.get(k, "")
+            return "—" if raw.lower() in ("", "n/a", "norpt", "no report") else raw
+
+        utc = localize(now, "UTC")
+        self.text(151, 155, utc.strftime("%H:%M:%S"), 40, WHITE, 260, True)
+        self.text(288, 157, "UTC", 16, ink)
+        title = {
+            "solar": "SLUNEČNÍ AKTIVITA",
+            "hf": "PODMÍNKY ŠÍŘENÍ  /  KV",
+            "vhf": "AURORA  /  SPORADICKÁ E",
+        }[key]
+        self.text(559, 155, title, 21, ink, 450)
+        self.box(18, 187, 764, 2, face)
+        if key == "solar":
+            for radius, color in (
+                (103, "#341c25"),
+                (92, "#58252a"),
+                (81, "#b74323"),
+                (76, "#fa7327"),
+                (63, "#ffa536"),
+                (51, "#ffca50"),
+            ):
+                self.panel.create_oval(
+                    *self.xy(132 - radius, 313 - radius),
+                    *self.xy(132 + radius, 313 + radius),
+                    fill=color,
+                    outline="",
+                )
+            for i in range(24):
+                angle = i * math.pi / 12
+
+                def point(r):
+                    return self.xy(132 + r * math.cos(angle), 313 + r * math.sin(angle))
+
+                self.panel.create_line(
+                    *point(87),
+                    *point(101 if i % 2 == 0 else 94),
+                    width=max(1, 2 * self.scale),
+                    fill=accent,
+                )
+            self.text(132, 294, "SFI", 20, "#702812")
+            self.text(132, 334, value("solarflux"), 42, "#401420", 118, True)
+            for i, (name, field) in enumerate(
+                (
+                    ("Sluneční skvrny", "sunspots"),
+                    ("X-ray", "xray"),
+                    ("Vítr · km/s", "solarwind"),
+                    ("A-index", "aindex"),
+                    ("K-index", "kindex"),
+                    ("Bz · nT", "magneticfield"),
+                )
+            ):
+                x, y = 260 + i % 3 * 175, 204 + i // 3 * 113
+                self.box(x, y, 167, 105, face)
+                self.text(x + 83, y + 26, name, 16, ink, 150)
+                self.text(x + 83, y + 66, value(field), 32, WHITE, 152, True)
+        elif key == "hf":
+            for x, label in ((121, "PÁSMO"), (319, "DEN"), (513, "NOC")):
+                self.text(x, 210, label, 16, ink)
+            for i, name in enumerate(("80m-40m", "30m-20m", "17m-15m", "12m-10m")):
+                y = 249 + i * 50
+                self.text(121, y, name.replace("m-", "–").replace("m", " m"), 23, WHITE)
+                for x, period in ((319, "day"), (513, "night")):
+                    raw = value((name, period))
+                    label, color = {
+                        "good": ("Dobré", "#70ebba"),
+                        "fair": ("Průměrné", "#ffce75"),
+                        "poor": ("Slabé", "#ff9386"),
+                    }.get(raw.lower(), (raw, WHITE))
+                    self.box(x - 93, y - 22, 186, 44, face)
+                    self.box(x - 93, y - 22, 4, 44, color)
+                    self.text(x, y, label, 20, color, 170)
+            for i, (label, field) in enumerate(
+                (("SFI", "solarflux"), ("K-index", "kindex"), ("Šum", "signalnoise"))
+            ):
+                self.text(699, 218 + i * 76, label, 15, ink)
+                self.text(699, 250 + i * 76, value(field), 24, WHITE, 148, True)
+        else:
+            for i in range(88):
+                x = 23 + i * 3
+                y = 259 + 24 * math.sin(i / 15) + 12 * math.sin(i / 7)
+                self.box(x, y, 3, 342 - y, ("#21445f", "#285775", "#305082")[i // 30])
+                self.box(
+                    x, y, 3, 6 + 10 * (1 + math.sin(i / 6)), ink if i < 50 else accent
+                )
+            self.panel.create_polygon(
+                *(
+                    self.xy(x, y)
+                    for x, y in [
+                        (22, 347),
+                        (22, 313),
+                        (76, 280),
+                        (129, 327),
+                        (211, 265),
+                        (287, 327),
+                        (287, 347),
+                    ]
+                ),
+                fill="#191a35",
+                outline="",
+            )
+            self.text(155, 364, "Geomagnetické pole", 16, accent)
+            field = value("geomagfield")
+            self.text(
+                155,
+                394,
+                {"UNSETTLD": "Neklidné", "QUIET": "Klidné", "ACTIVE": "Aktivní"}.get(
+                    field.upper(), field
+                ),
+                22,
+                ink,
+                257,
+            )
+            self.text(155, 420, "K-index  " + value("kindex"), 16, WHITE)
+            for i, (label, area) in enumerate(
+                (
+                    ("Aurora · sever", "northern_hemi"),
+                    ("Es · Evropa", "europe"),
+                    ("Es · Evropa 6 m", "europe_6m"),
+                    ("Es · Evropa 4 m", "europe_4m"),
+                    ("Es · Sev. Amerika", "north_america"),
+                )
+            ):
+                y = 201 + i * 46
+                self.box(303, y, 480, 42, face)
+                raw = value(("E-Skip" if i else "vhf-aurora", area))
+                status = {"band closed": "Zavřeno", "band open": "Otevřeno"}.get(
+                    raw.lower(), raw
+                )
+                self.text(424, y + 21, label, 18, WHITE, 232)
+                self.text(
+                    658, y + 21, status, 18, accent if status == "Zavřeno" else ink, 224
+                )
+        self.text(157, 457, "HAMQSL.com  ·  N0NBH", 16, ink)
+        stale = feed.failed or (
+            feed.stamp and (utc - feed.stamp).total_seconds() > 14400
+        )
+        if feed.stamp:
+            status = (
+                "Starší data  ·  " if stale else "Data  ·  "
+            ) + feed.stamp.strftime("%d. %m. %Y   %H:%M UTC")
+        else:
+            status = "Data nedostupná" if feed.failed else "Načítám data…"
+        self.text(555, 457, status, 16, "#ff977e" if stale else WHITE, 455)
+
     def render_skin(self, key, now):
         title, bg, face, ink, accent, design = SKINS[key]
         utc = localize(now, "UTC")
@@ -1305,6 +1918,12 @@ class Clock:
         for y in (45, 59, 73):
             self.box(736, y, 38, 4, ink)
         self.box(0, 118, 800, 2, ink)
+        if design == "iss":
+            self.iss_view(now)
+            return
+        if design == "solar":
+            self.solar_view(key, now, face, ink, accent)
+            return
         if design == "cluster":
             self.cluster_skin(key, now, face, ink, accent)
             return
@@ -1384,6 +2003,14 @@ class Clock:
             self.light.apply(now.hour)
         if sys.argv[1:] != ["--check"]:
             self.cluster.poll(self.cluster_kinds())
+            self.solar.poll(
+                (self.screen == "home" and self.skin in SOLAR_KEYS)
+                or (self.screen == "skins" and self.preview in SOLAR_KEYS)
+            )
+            self.iss.poll(
+                (self.screen == "home" and self.skin == "iss")
+                or (self.screen == "skins" and self.preview == "iss")
+            )
         if self.screen in ("home", "skins"):
             self.draw()
         else:
@@ -1447,6 +2074,8 @@ class Clock:
             self.button(8, 402, 784, 72, "Zpět na mapu", lambda: self.show("map"))
         elif self.screen == "brightness":
             self.brightness_view()
+        elif self.screen == "locator":
+            self.locator_view()
         elif self.screen == "callsign":
             self.callsign_view()
         elif self.screen == "menu":
@@ -2607,6 +3236,1746 @@ FLAGS = {
     "ZM": b"R0lGODdhGAASAIUAABmKAO99AMNxAK5wAKRwAKBvAKNqAJdzAJhsAJdmAISEAIZzAI5yAJZoAI9oAEx7AFR2ADR/ADR+ACeEACeAACd/ABmJABmHABmGABmFABmDABmCABl/ABl+ABl7AH5sAHxVCHpxAHR0AHNzAGx1AHtVCFR1AEtvBGFYByFVAd4gEKwyDRQiAQ1FAQAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAAAGAASAEAIjwABCBxIkKCFggMPIlwIQoWKFS5csAhAcSFDhxAlUgxg0SIGDhA+mOjQ8eLDiBMrlhzIwQEBBgcWhEBgYMTKgSdKlEDRokUKBUBvCmx4UqPKm0QzpuQotEIEDRgycLiwgUIFoQI9iCggYECCBiQmYB14QcIDDmOHYkS5EWtStkdXvjXKFOlaum7vLs1bdGlAADs=",
     "ZW": b"R0lGODdhGAASAIYAAP////zv7/Dw8O/v7/nf3+Hh4OHg3//SANDR0M/Qz8O/v7awsPGxpNu7bd+yAPGvr+6fn8ybAKmnoKmnn4CbAH+bAOyPj72WJNWGAMZ8AOZvb7RwG5CTkKKJEJyEELOPAKeGAI+Sj4CAgHKKAG6GAH9/gH1zcHtyb21wYGxuYHdrMHNnMORfX9VSIuFPT9dVAN5AQN41AN40ANwnANQAALxZML9eFrcrALErAM0pHX4QEGBAQV5AQTBPMCBGIHkQEJ8AAZ4AAZkAAQBkAABJAABGAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAAAGAASAEAIwQBDFBlCsKDBgwiHAAig4YWDCDUCAJhYwojFixgtAkDgI6FHhBMnEjCw4oDJkyhTmgzJ0sQNGTBjypw5cUAKEhVy6tzJc2fIBjMeTFTwg4bRo0iRTrRg48IGFhMF7AgCpKrVq1VZSuigsmtKAAl6fBxLkOUED17THmAJY+IJHDHiyp1LlyGMFhhywHBBYAAPIVgDAxGZAcQHBixFZFxsZKLQiRAALNCRtPJRlgAKqFDbNSqKERRCix5NejQHImTJBgQAOw==",
 }
+
+ORBIT_MAP = (
+    b"R0lGODdhIAPYAIEAAEdxiiNTZQ0hOAAAACwAAAAAIAPYAEAI/wABCBRAsKDBgwgTKlzIUKFAAA0j"
+    b"Spwo8SHFixgpWszIsePBjR5DZgQpsmTFgSZTNiSpsqVBli5dwoypciZNkzZvisyps6fPn0BpBhha"
+    b"cKjRo0iTKl3K1KjOplCjSo0atKrVq1izat3KtavXr2CnCmBqEGpCswSnqk1acq3bt3DjygVLt25K"
+    b"uHbl6j1Kt6ndvxT3ClZ6drDfsoYPk0UboLDUtIPvJp6MFrBVykgtj60sFrPnz6BDi1aL+K3Hxpud"
+    b"IhzNurXrtQxRQ1a9euJi2i1Naw5rePXr38CDCx9OvDjfy0s1G1+OO6Po3dAds+2YPPV0hcyza9/O"
+    b"HTnp6OBjcv8fn7h0ZumEw2eVXZS8+/fw4/ee3Vy9/fsH5cPHz7/9/PyI0Xeef3tJJlZD+iU4nkQH"
+    b"9ucgfgq69uCEDBKVlm8FYheYhWcFaB2HEYYYH4LXkUgWhRPxZJeKddmEm3EPsVeWgPUBxSJdN970"
+    b"Voz68fjbhWv5GJ+Q8BF5XIsogZcjiihyaN53KjHGpHoiLocecKdV+Rx2Tk7p5ZdgzjcgmA5qSd6V"
+    b"umEVl4FORdbWmGTGKeecJpY4oGJ60UmdmXzWyNtxXfbkp4AmBWqdf3omquiiNJ7J6FZ9VvYoR+l9"
+    b"KGOdh02q6aZ0Rpohp7YpCKpWJyLYaH6VotpYquWFauiosC7/6ilesUYkX61kdjmoeJjuauuruAbb"
+    b"JJ/C9ureQg0WC5iEjcJp36rAKittbsdOW2hxGJVqLVCzZhrdkl6B25W4XJEb0l5GwmaVuVqxu6dc"
+    b"QkLnLlbz/oRUuuThe2S4SW7rr0it/SvwwNt++uelBCdsq6XJKuzwwxDP1pWkEVeM4WMWZ6zxxhx3"
+    b"7PHHIIcs8sgCV0fyySinrPKoBq+M5p3dZsdlzDTL/GXNOP9XlKY59+zzz0DT6pOMumrrUtBIJ630"
+    b"0kw37bS3O7ss9dRUV211yAhX2F1sT1MM3ZZXE0jVoWGXzXCeiKbarLpiu0lqpGY7B3WWlfra9dgA"
+    b"m3wz2k/e/w30u4LJHTCbF6v9l82qsuf34oxLVS+Bayd7lI8aJv6bvsQ51G/ebF/80ea7PV4Vi5gh"
+    b"CxXm26GunerZsc6c678qVvlKoEsbaOPOni1csdVB2TbuwDcepdFxbxg8syQq3Kfusulc+PE4dzhW"
+    b"8ZZBb/jKc2Xr64fTR973cFxbj7zvnEdLPZU/n/89+K6ab7z4PQtOWNbqMwot0a0KxVfuI8OvuGfd"
+    b"A9BmmOe/7NVPf/QLFt9mxj+tAWpuJSsg8Qg4GR1V8H3OK9EBN6gmvF1NgpR5lgeHtr80nYso1+Og"
+    b"Co8Gvu0pCoQGhJALh7cvwjkwgf8SXVB0aKPaWYZdwXGdWf9wiBMfAgaIwBEi+VrCw5+ITm8MnApI"
+    b"EJa1GjWQI030SRZX6J3FTWtEYXPLxExnwhu6j4sF81nCRNW+M26wOUu0HBHRqD4RRcxK8kuh1ZZn"
+    b"QTfSEVeIwx7y/ohBNRIyZVhSodAOycJFAg40jESZ8yJJyYy96HCWq+SwyqjJTnrykywbIShHScqd"
+    b"GPEvW9RJKm+ySpq0MiavlMkpVzRLJEEkPLFkYi1xtEuw5LKUHdQjMNHnNgFyC4YhHKYZLeQX/M3w"
+    b"ZUirFTKnSU0thbKagXweBNcnxvJh85vgtOZVwknOcprznOjcjzLXyc52uvOd8IynPKc2v/f8Dn4u"
+    b"m2Onrjj/z40RTY7PFFvkLgVJgMKQQhhbGyMb1k9QddOgAU1cswbKyfWkL5IarN52iAlBfmq0hkOT"
+    b"qD7zUs/PGAuKFCxdH+HGO5RCaoLaSyfe9GNRYV7EnBQNDTf9dB1HPjJzgKyWNlO6O6LK9GnQXOZR"
+    b"XzNQbWZopCetaCOl6pVi5pQzS82qUGmo1UkWaqcwtRdDFZg/iHb1rJMs6ZrCk1AEdk1QBfWnS2On"
+    b"OAoy6KpoLaBY2yrDiH7lf9Yz64/SmBmv0bVNVcxrVkuDKq6KsniKDVwEI0tZoIIUYKAsp0LDN9ag"
+    b"VvazrGlsQ2+KVpWZFEgAjCJYw4pX0J6WjKqBKjzDiUjJ/5oImk4KkVJd2zn5jfanuDObT08oTL0x"
+    b"57CVjZpT/fi8317Li/Vjam5i2jzeFpWzzuytc59SQj5yUJ2CtS6xYrrd3ahVpY5lLskoG17rlldP"
+    b"dmrZXgUJwnuWNaOkPSjkSOlRYVF1uYW8rMZo21r00g1suG0Vft8LsdH8dKcX4p6/yLlcq7o1hnmU"
+    b"r2wLx2CPYVhqWrWvTWu6zQuvlbgC7jDWFoxdw84OVmdNKknnyl0quvimEFWxadNzXWl+NjogSrFj"
+    b"q1piHdN3QZvSlpDba8iWxre/LYaykT+o2xV3y5K9S+CnJOXXKSsvZwFco3dBdmPyjbjF9vWytYBn"
+    b"OzBSjf/F70JU3iqsZCiqV83m9duawcvF5LCFVVKWTt+Geq4B4pmjfxvYrcirzM5K+NBfBLOiExTV"
+    b"LlPZwjnmyp0hrekqPWyj+aVxHZHM6QlHyGLHDfCSJRm/C5caPNrJ52DLB9lovnpS2QQxgoeZtFvb"
+    b"r8fUw/Rsy7panfr6hcY+tidXPVViv23Tyg71BaNN7Rta6mtFrnalHa3tblOX2UGZn7ffNNxxm7uv"
+    b"cD53hrmt7v6Au93w3raURR3vetvbS7fZ8L33ze9++/vfAA+4wAce7kATXLnKgjZvDu5jwJ7Zyw20"
+    b"47fFK99us3uvY4sjWSnO8fomueNxvSbIR45Pd9eZ5BX/X9bFi43ylod4ny4nNWxjTvOas5ZNNs+5"
+    b"znfO8577/OdAPyrDh070ohv96EhPutKXnnSvMv3plya5UqFO9Tark5r3cXjKxaPxXHW96ugWMJfr"
+    b"NmujQo8/ktX3m7cO9man0JmFTqmIHyrvwD6ItWrfm6XrcqCHt51SzsZqd53dxYse8sMk3mqnxXjj"
+    b"dZ64kHSW++8YdqqJ1YyQ2a5K0GZu8Cgr3PEzzRON822o0Ba+ynmvWualPSYCz6iN5f6a5h0c4emm"
+    b"pjbIDXkAPYhHnIuTU2yfvd+ZPPegPzYwvk3vYq9tULyClfN8dXuueca+X9HtbCwvsPFbrertLxhO"
+    b"woa+/+mtzmezG6f43vcUk4FOqLrz/t1RJLw3H98X26JfyetP/znzyHqbt3biiJVuAPhf0td5p+dI"
+    b"+peAqZd7LhdnjGVXaIJx0edZwqaAP2Z/uOd7g6N9eiaB3LaAgENY08aBFng8yHJ/w/ds3QSCdKY0"
+    b"K3Vi9NZgnVcq2tWCJTgrtpFpAAZfMPN5B3Y3GjiCd3RzvdJU8XeDl+eBjcdWq2d5epVgqSVm95OC"
+    b"5jFRsIeEY3ZME7hjL2KCNjhIDTcdS0iCWCg8kEEtMahrX8g0+Ud7YXgkvVWGQjdkdIRyEjVZcvhj"
+    b"j8ZgMjVoZ8hyLCgneZhcElN7KhZjGYghZIOHyNSG+v8naGqmhyLzeyhIgGT4c7HBaZolWh3jht6S"
+    b"TCi2hebnfQwYiKNEYScjhJ4DgZX4fWf2da3Ycg5oiDo2TaqHeLAlfuoCarXRcQUWiq/mP1EXeyfo"
+    b"Kke4hsmmi10lPTr4g8fmhWVDd8hYNC7EP6kGhZK4Pt3ng9sVXNG1geS2amI4iH5kOJZ4a03zRolU"
+    b"f+QIf8UmcJL2XVtzhAZ4iemXfEf3QGayQu0oPn+XX6NIf401R1RYW8sXi4T4j8iFkGMIXIuoa8ED"
+    b"iJwEcgp5YPZYj8bzerImjBe5TQGYVwhXkdTliHuHWQapXx25QFd4dlWYWahhio9yju/jPayGTRIZ"
+    b"hQP/OFjnp08wqY49KYjEeE/AVZKRZpM3GX6UkpI2pXu3h2fciGtrtXKQ6Hzu+HHgNI24+FzBp4zS"
+    b"uIdyE2YiqYRbGY2beJTH94Kw2H8qOX9hSWQkWZVWhlNmSZRa2YRfOZcYKVBtiW1duXZLRVQf1ZBB"
+    b"2Jc5uZciVJBV+JRW+XKxM2NpSIf/dy2+YZiIJltMCWPipXKIOYtmJZlPYmiUeZix5l/ZeDhd+JNT"
+    b"+WInlDx5GZpuyZBISX0gGXbCp5iFkYub6ZqmOY+yGZQBSTMJB34C2H13pZv4Vn4fs3mmdh65aZfG"
+    b"OSWn1j/R82VqtTCReZfPyYRsNIk4KFc393heQ5fZ/ymWLPVp6kdm9CaNeNeM45l4yrmc0ZmKHik5"
+    b"xDN4QQaHafmZ7QmbwLlnNHVkramIAdqRmLKfv9lkTqZ49IR/C4eV9nk7cFl1jOOfCkqWE7gqCFdF"
+    b"8yeTMwOaYQmEFOoop1hDEeoc4vdge8mGk2ZPRgaX4mmg9NifK+pmxghMXzegMBqj58mINFqEC7WV"
+    b"zsl1ttdvMSOFi/aFdfhaz9dptEZwWQifvMmVtlmT0wdrJdpunuYwVVppirSdOWpiPUqd2KKWL+qd"
+    b"5YlA2emlqDam22ih0/mldcmmVLqOaummCAqn6wZsJzl+I9preJqTZbeRbmijfvqnuyVdYXSZhGp4"
+    b"hv/qfskYN/LXTozaqJ73qOeDgf2UlZWqqJT6lmt5QLk5bERIXEp5pZ65dIPaqcPom11kdKmqqnZa"
+    b"g0QWqtTmdLAKb48Zb9lTprd6i7SKhr9abR9JmL16eDi6oU0nkMVqcbnqb6y6rM84qgP3qdBaraAn"
+    b"q8t6rNZ6qVIpR9v6rT8qiuA6rtfareR6ruiaruq6ruzaru76rvAar+6KmvJarx4WpPaar+uFr0Rq"
+    b"rvWnfNuTKTjUevgprvqaYUMnonmamfNaWAYbRqbSXKE4qXi5fQaKkyLITBZbsf0omJ2omuSJny1J"
+    b"k5kIqNgKlR2bsruWsZTGYaV6pLGisjJrq4v5iDFTObM4G6hot6lIuJvDqaM5G7RbypeBxn7ctbAe"
+    b"e6BCu7SYKitMq4+5+rMc+7RUi7EiV7VYm7VsBqxKOpha+7VgG7ZiO7ZkW7Zme7Zom7Zqu7Y3GBAA"
+    b"Ow=="
+)
+
+# SGP4 propagation from python-sgp4 2.27 (comments condensed).
+# The MIT License (MIT)
+# Copyright © 2012–2016 Brandon Rhodes
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+from math import atan2, cos, fabs, pi, sin, sqrt
+
+deg2rad = pi / 180.0
+_nan = float("NaN")
+false = (_nan, _nan, _nan)
+true = True
+twopi = 2.0 * pi
+
+
+def _dpper(satrec, inclo, init, ep, inclp, nodep, argpp, mp, opsmode):
+    e3 = satrec.e3
+    ee2 = satrec.ee2
+    peo = satrec.peo
+    pgho = satrec.pgho
+    pho = satrec.pho
+    pinco = satrec.pinco
+    plo = satrec.plo
+    se2 = satrec.se2
+    se3 = satrec.se3
+    sgh2 = satrec.sgh2
+    sgh3 = satrec.sgh3
+    sgh4 = satrec.sgh4
+    sh2 = satrec.sh2
+    sh3 = satrec.sh3
+    si2 = satrec.si2
+    si3 = satrec.si3
+    sl2 = satrec.sl2
+    sl3 = satrec.sl3
+    sl4 = satrec.sl4
+    t = satrec.t
+    xgh2 = satrec.xgh2
+    xgh3 = satrec.xgh3
+    xgh4 = satrec.xgh4
+    xh2 = satrec.xh2
+    xh3 = satrec.xh3
+    xi2 = satrec.xi2
+    xi3 = satrec.xi3
+    xl2 = satrec.xl2
+    xl3 = satrec.xl3
+    xl4 = satrec.xl4
+    zmol = satrec.zmol
+    zmos = satrec.zmos
+    zns = 1.19459e-05
+    zes = 0.01675
+    znl = 0.00015835218
+    zel = 0.0549
+    zm = zmos + zns * t
+    if init == "y":
+        zm = zmos
+    zf = zm + 2.0 * zes * sin(zm)
+    sinzf = sin(zf)
+    f2 = 0.5 * sinzf * sinzf - 0.25
+    f3 = -0.5 * sinzf * cos(zf)
+    ses = se2 * f2 + se3 * f3
+    sis = si2 * f2 + si3 * f3
+    sls = sl2 * f2 + sl3 * f3 + sl4 * sinzf
+    sghs = sgh2 * f2 + sgh3 * f3 + sgh4 * sinzf
+    shs = sh2 * f2 + sh3 * f3
+    zm = zmol + znl * t
+    if init == "y":
+        zm = zmol
+    zf = zm + 2.0 * zel * sin(zm)
+    sinzf = sin(zf)
+    f2 = 0.5 * sinzf * sinzf - 0.25
+    f3 = -0.5 * sinzf * cos(zf)
+    sel = ee2 * f2 + e3 * f3
+    sil = xi2 * f2 + xi3 * f3
+    sll = xl2 * f2 + xl3 * f3 + xl4 * sinzf
+    sghl = xgh2 * f2 + xgh3 * f3 + xgh4 * sinzf
+    shll = xh2 * f2 + xh3 * f3
+    pe = ses + sel
+    pinc = sis + sil
+    pl = sls + sll
+    pgh = sghs + sghl
+    ph = shs + shll
+    if init == "n":
+        pe = pe - peo
+        pinc = pinc - pinco
+        pl = pl - plo
+        pgh = pgh - pgho
+        ph = ph - pho
+        inclp = inclp + pinc
+        ep = ep + pe
+        sinip = sin(inclp)
+        cosip = cos(inclp)
+        if inclp >= 0.2:
+            ph /= sinip
+            pgh -= cosip * ph
+            argpp += pgh
+            nodep += ph
+            mp += pl
+        else:
+            sinop = sin(nodep)
+            cosop = cos(nodep)
+            alfdp = sinip * sinop
+            betdp = sinip * cosop
+            dalf = ph * cosop + pinc * cosip * sinop
+            dbet = -ph * sinop + pinc * cosip * cosop
+            alfdp = alfdp + dalf
+            betdp = betdp + dbet
+            nodep = nodep % twopi if nodep >= 0.0 else -(-nodep % twopi)
+            if nodep < 0.0 and opsmode == "a":
+                nodep = nodep + twopi
+            xls = mp + argpp + pl + pgh + (cosip - pinc * sinip) * nodep
+            xnoh = nodep
+            nodep = atan2(alfdp, betdp)
+            if nodep < 0.0 and opsmode == "a":
+                nodep = nodep + twopi
+            if fabs(xnoh - nodep) > pi:
+                if nodep < xnoh:
+                    nodep = nodep + twopi
+                else:
+                    nodep = nodep - twopi
+            mp += pl
+            argpp = xls - mp - cosip * nodep
+    return (ep, inclp, nodep, argpp, mp)
+
+
+def _dscom(
+    epoch,
+    ep,
+    argpp,
+    tc,
+    inclp,
+    nodep,
+    np,
+    e3,
+    ee2,
+    peo,
+    pgho,
+    pho,
+    pinco,
+    plo,
+    se2,
+    se3,
+    sgh2,
+    sgh3,
+    sgh4,
+    sh2,
+    sh3,
+    si2,
+    si3,
+    sl2,
+    sl3,
+    sl4,
+    xgh2,
+    xgh3,
+    xgh4,
+    xh2,
+    xh3,
+    xi2,
+    xi3,
+    xl2,
+    xl3,
+    xl4,
+    zmol,
+    zmos,
+):
+    zes = 0.01675
+    zel = 0.0549
+    c1ss = 2.9864797e-06
+    c1l = 4.7968065e-07
+    zsinis = 0.39785416
+    zcosis = 0.91744867
+    zcosgs = 0.1945905
+    zsings = -0.98088458
+    nm = np
+    em = ep
+    snodm = sin(nodep)
+    cnodm = cos(nodep)
+    sinomm = sin(argpp)
+    cosomm = cos(argpp)
+    sinim = sin(inclp)
+    cosim = cos(inclp)
+    emsq = em * em
+    betasq = 1.0 - emsq
+    rtemsq = sqrt(betasq)
+    peo = 0.0
+    pinco = 0.0
+    plo = 0.0
+    pgho = 0.0
+    pho = 0.0
+    day = epoch + 18261.5 + tc / 1440.0
+    xnodce = (4.523602 - 0.00092422029 * day) % twopi
+    stem = sin(xnodce)
+    ctem = cos(xnodce)
+    zcosil = 0.91375164 - 0.03568096 * ctem
+    zsinil = sqrt(1.0 - zcosil * zcosil)
+    zsinhl = 0.089683511 * stem / zsinil
+    zcoshl = sqrt(1.0 - zsinhl * zsinhl)
+    gam = 5.8351514 + 0.001944368 * day
+    zx = 0.39785416 * stem / zsinil
+    zy = zcoshl * ctem + 0.91744867 * zsinhl * stem
+    zx = atan2(zx, zy)
+    zx = gam + zx - xnodce
+    zcosgl = cos(zx)
+    zsingl = sin(zx)
+    zcosg = zcosgs
+    zsing = zsings
+    zcosi = zcosis
+    zsini = zsinis
+    zcosh = cnodm
+    zsinh = snodm
+    cc = c1ss
+    xnoi = 1.0 / nm
+    for lsflg in (1, 2):
+        a1 = zcosg * zcosh + zsing * zcosi * zsinh
+        a3 = -zsing * zcosh + zcosg * zcosi * zsinh
+        a7 = -zcosg * zsinh + zsing * zcosi * zcosh
+        a8 = zsing * zsini
+        a9 = zsing * zsinh + zcosg * zcosi * zcosh
+        a10 = zcosg * zsini
+        a2 = cosim * a7 + sinim * a8
+        a4 = cosim * a9 + sinim * a10
+        a5 = -sinim * a7 + cosim * a8
+        a6 = -sinim * a9 + cosim * a10
+        x1 = a1 * cosomm + a2 * sinomm
+        x2 = a3 * cosomm + a4 * sinomm
+        x3 = -a1 * sinomm + a2 * cosomm
+        x4 = -a3 * sinomm + a4 * cosomm
+        x5 = a5 * sinomm
+        x6 = a6 * sinomm
+        x7 = a5 * cosomm
+        x8 = a6 * cosomm
+        z31 = 12.0 * x1 * x1 - 3.0 * x3 * x3
+        z32 = 24.0 * x1 * x2 - 6.0 * x3 * x4
+        z33 = 12.0 * x2 * x2 - 3.0 * x4 * x4
+        z1 = 3.0 * (a1 * a1 + a2 * a2) + z31 * emsq
+        z2 = 6.0 * (a1 * a3 + a2 * a4) + z32 * emsq
+        z3 = 3.0 * (a3 * a3 + a4 * a4) + z33 * emsq
+        z11 = -6.0 * a1 * a5 + emsq * (-24.0 * x1 * x7 - 6.0 * x3 * x5)
+        z12 = -6.0 * (a1 * a6 + a3 * a5) + emsq * (
+            -24.0 * (x2 * x7 + x1 * x8) - 6.0 * (x3 * x6 + x4 * x5)
+        )
+        z13 = -6.0 * a3 * a6 + emsq * (-24.0 * x2 * x8 - 6.0 * x4 * x6)
+        z21 = 6.0 * a2 * a5 + emsq * (24.0 * x1 * x5 - 6.0 * x3 * x7)
+        z22 = 6.0 * (a4 * a5 + a2 * a6) + emsq * (
+            24.0 * (x2 * x5 + x1 * x6) - 6.0 * (x4 * x7 + x3 * x8)
+        )
+        z23 = 6.0 * a4 * a6 + emsq * (24.0 * x2 * x6 - 6.0 * x4 * x8)
+        z1 = z1 + z1 + betasq * z31
+        z2 = z2 + z2 + betasq * z32
+        z3 = z3 + z3 + betasq * z33
+        s3 = cc * xnoi
+        s2 = -0.5 * s3 / rtemsq
+        s4 = s3 * rtemsq
+        s1 = -15.0 * em * s4
+        s5 = x1 * x3 + x2 * x4
+        s6 = x2 * x3 + x1 * x4
+        s7 = x2 * x4 - x1 * x3
+        if lsflg == 1:
+            ss1 = s1
+            ss2 = s2
+            ss3 = s3
+            ss4 = s4
+            ss5 = s5
+            ss6 = s6
+            ss7 = s7
+            sz1 = z1
+            sz2 = z2
+            sz3 = z3
+            sz11 = z11
+            sz12 = z12
+            sz13 = z13
+            sz21 = z21
+            sz22 = z22
+            sz23 = z23
+            sz31 = z31
+            sz32 = z32
+            sz33 = z33
+            zcosg = zcosgl
+            zsing = zsingl
+            zcosi = zcosil
+            zsini = zsinil
+            zcosh = zcoshl * cnodm + zsinhl * snodm
+            zsinh = snodm * zcoshl - cnodm * zsinhl
+            cc = c1l
+    zmol = (4.7199672 + 0.2299715 * day - gam) % twopi
+    zmos = (6.2565837 + 0.017201977 * day) % twopi
+    se2 = 2.0 * ss1 * ss6
+    se3 = 2.0 * ss1 * ss7
+    si2 = 2.0 * ss2 * sz12
+    si3 = 2.0 * ss2 * (sz13 - sz11)
+    sl2 = -2.0 * ss3 * sz2
+    sl3 = -2.0 * ss3 * (sz3 - sz1)
+    sl4 = -2.0 * ss3 * (-21.0 - 9.0 * emsq) * zes
+    sgh2 = 2.0 * ss4 * sz32
+    sgh3 = 2.0 * ss4 * (sz33 - sz31)
+    sgh4 = -18.0 * ss4 * zes
+    sh2 = -2.0 * ss2 * sz22
+    sh3 = -2.0 * ss2 * (sz23 - sz21)
+    ee2 = 2.0 * s1 * s6
+    e3 = 2.0 * s1 * s7
+    xi2 = 2.0 * s2 * z12
+    xi3 = 2.0 * s2 * (z13 - z11)
+    xl2 = -2.0 * s3 * z2
+    xl3 = -2.0 * s3 * (z3 - z1)
+    xl4 = -2.0 * s3 * (-21.0 - 9.0 * emsq) * zel
+    xgh2 = 2.0 * s4 * z32
+    xgh3 = 2.0 * s4 * (z33 - z31)
+    xgh4 = -18.0 * s4 * zel
+    xh2 = -2.0 * s2 * z22
+    xh3 = -2.0 * s2 * (z23 - z21)
+    return (
+        snodm,
+        cnodm,
+        sinim,
+        cosim,
+        sinomm,
+        cosomm,
+        day,
+        e3,
+        ee2,
+        em,
+        emsq,
+        gam,
+        peo,
+        pgho,
+        pho,
+        pinco,
+        plo,
+        rtemsq,
+        se2,
+        se3,
+        sgh2,
+        sgh3,
+        sgh4,
+        sh2,
+        sh3,
+        si2,
+        si3,
+        sl2,
+        sl3,
+        sl4,
+        s1,
+        s2,
+        s3,
+        s4,
+        s5,
+        s6,
+        s7,
+        ss1,
+        ss2,
+        ss3,
+        ss4,
+        ss5,
+        ss6,
+        ss7,
+        sz1,
+        sz2,
+        sz3,
+        sz11,
+        sz12,
+        sz13,
+        sz21,
+        sz22,
+        sz23,
+        sz31,
+        sz32,
+        sz33,
+        xgh2,
+        xgh3,
+        xgh4,
+        xh2,
+        xh3,
+        xi2,
+        xi3,
+        xl2,
+        xl3,
+        xl4,
+        nm,
+        z1,
+        z2,
+        z3,
+        z11,
+        z12,
+        z13,
+        z21,
+        z22,
+        z23,
+        z31,
+        z32,
+        z33,
+        zmol,
+        zmos,
+    )
+
+
+def _dsinit(
+    xke,
+    cosim,
+    emsq,
+    argpo,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    sinim,
+    ss1,
+    ss2,
+    ss3,
+    ss4,
+    ss5,
+    sz1,
+    sz3,
+    sz11,
+    sz13,
+    sz21,
+    sz23,
+    sz31,
+    sz33,
+    t,
+    tc,
+    gsto,
+    mo,
+    mdot,
+    no,
+    nodeo,
+    nodedot,
+    xpidot,
+    z1,
+    z3,
+    z11,
+    z13,
+    z21,
+    z23,
+    z31,
+    z33,
+    ecco,
+    eccsq,
+    em,
+    argpm,
+    inclm,
+    mm,
+    nm,
+    nodem,
+    irez,
+    atime,
+    d2201,
+    d2211,
+    d3210,
+    d3222,
+    d4410,
+    d4422,
+    d5220,
+    d5232,
+    d5421,
+    d5433,
+    dedt,
+    didt,
+    dmdt,
+    dnodt,
+    domdt,
+    del1,
+    del2,
+    del3,
+    xfact,
+    xlamo,
+    xli,
+    xni,
+):
+    q22 = 1.7891679e-06
+    q31 = 2.1460748e-06
+    q33 = 2.2123015e-07
+    root22 = 1.7891679e-06
+    root44 = 7.3636953e-09
+    root54 = 2.1765803e-09
+    rptim = 0.0043752690880113
+    root32 = 3.7393792e-07
+    root52 = 1.1428639e-07
+    x2o3 = 2.0 / 3.0
+    znl = 0.00015835218
+    zns = 1.19459e-05
+    irez = 0
+    if 0.0034906585 < nm < 0.0052359877:
+        irez = 1
+    if 0.00826 <= nm <= 0.00924 and em >= 0.5:
+        irez = 2
+    ses = ss1 * zns * ss5
+    sis = ss2 * zns * (sz11 + sz13)
+    sls = -zns * ss3 * (sz1 + sz3 - 14.0 - 6.0 * emsq)
+    sghs = ss4 * zns * (sz31 + sz33 - 6.0)
+    shs = -zns * ss2 * (sz21 + sz23)
+    if inclm < 0.052359877 or inclm > pi - 0.052359877:
+        shs = 0.0
+    if sinim != 0.0:
+        shs = shs / sinim
+    sgs = sghs - cosim * shs
+    dedt = ses + s1 * znl * s5
+    didt = sis + s2 * znl * (z11 + z13)
+    dmdt = sls - znl * s3 * (z1 + z3 - 14.0 - 6.0 * emsq)
+    sghl = s4 * znl * (z31 + z33 - 6.0)
+    shll = -znl * s2 * (z21 + z23)
+    if inclm < 0.052359877 or inclm > pi - 0.052359877:
+        shll = 0.0
+    domdt = sgs + sghl
+    dnodt = shs
+    if sinim != 0.0:
+        domdt = domdt - cosim / sinim * shll
+        dnodt = dnodt + shll / sinim
+    dndt = 0.0
+    theta = (gsto + tc * rptim) % twopi
+    em = em + dedt * t
+    inclm = inclm + didt * t
+    argpm = argpm + domdt * t
+    nodem = nodem + dnodt * t
+    mm = mm + dmdt * t
+    if irez != 0:
+        aonv = pow(nm / xke, x2o3)
+        if irez == 2:
+            cosisq = cosim * cosim
+            emo = em
+            em = ecco
+            emsqo = emsq
+            emsq = eccsq
+            eoc = em * emsq
+            g201 = -0.306 - (em - 0.64) * 0.44
+            if em <= 0.65:
+                g211 = 3.616 - 13.247 * em + 16.29 * emsq
+                g310 = -19.302 + 117.39 * em - 228.419 * emsq + 156.591 * eoc
+                g322 = -18.9068 + 109.7927 * em - 214.6334 * emsq + 146.5816 * eoc
+                g410 = -41.122 + 242.694 * em - 471.094 * emsq + 313.953 * eoc
+                g422 = -146.407 + 841.88 * em - 1629.014 * emsq + 1083.435 * eoc
+                g520 = -532.114 + 3017.977 * em - 5740.032 * emsq + 3708.276 * eoc
+            else:
+                g211 = -72.099 + 331.819 * em - 508.738 * emsq + 266.724 * eoc
+                g310 = -346.844 + 1582.851 * em - 2415.925 * emsq + 1246.113 * eoc
+                g322 = -342.585 + 1554.908 * em - 2366.899 * emsq + 1215.972 * eoc
+                g410 = -1052.797 + 4758.686 * em - 7193.992 * emsq + 3651.957 * eoc
+                g422 = -3581.69 + 16178.11 * em - 24462.77 * emsq + 12422.52 * eoc
+                if em > 0.715:
+                    g520 = -5149.66 + 29936.92 * em - 54087.36 * emsq + 31324.56 * eoc
+                else:
+                    g520 = 1464.74 - 4664.75 * em + 3763.64 * emsq
+            if em < 0.7:
+                g533 = -919.2277 + 4988.61 * em - 9064.77 * emsq + 5542.21 * eoc
+                g521 = -822.71072 + 4568.6173 * em - 8491.4146 * emsq + 5337.524 * eoc
+                g532 = -853.666 + 4690.25 * em - 8624.77 * emsq + 5341.4 * eoc
+            else:
+                g533 = -37995.78 + 161616.52 * em - 229838.2 * emsq + 109377.94 * eoc
+                g521 = -51752.104 + 218913.95 * em - 309468.16 * emsq + 146349.42 * eoc
+                g532 = -40023.88 + 170470.89 * em - 242699.48 * emsq + 115605.82 * eoc
+            sini2 = sinim * sinim
+            f220 = 0.75 * (1.0 + 2.0 * cosim + cosisq)
+            f221 = 1.5 * sini2
+            f321 = 1.875 * sinim * (1.0 - 2.0 * cosim - 3.0 * cosisq)
+            f322 = -1.875 * sinim * (1.0 + 2.0 * cosim - 3.0 * cosisq)
+            f441 = 35.0 * sini2 * f220
+            f442 = 39.375 * sini2 * sini2
+            f522 = (
+                9.84375
+                * sinim
+                * (
+                    sini2 * (1.0 - 2.0 * cosim - 5.0 * cosisq)
+                    + 0.33333333 * (-2.0 + 4.0 * cosim + 6.0 * cosisq)
+                )
+            )
+            f523 = sinim * (
+                4.92187512 * sini2 * (-2.0 - 4.0 * cosim + 10.0 * cosisq)
+                + 6.56250012 * (1.0 + 2.0 * cosim - 3.0 * cosisq)
+            )
+            f542 = (
+                29.53125
+                * sinim
+                * (2.0 - 8.0 * cosim + cosisq * (-12.0 + 8.0 * cosim + 10.0 * cosisq))
+            )
+            f543 = (
+                29.53125
+                * sinim
+                * (-2.0 - 8.0 * cosim + cosisq * (12.0 + 8.0 * cosim - 10.0 * cosisq))
+            )
+            xno2 = nm * nm
+            ainv2 = aonv * aonv
+            temp1 = 3.0 * xno2 * ainv2
+            temp = temp1 * root22
+            d2201 = temp * f220 * g201
+            d2211 = temp * f221 * g211
+            temp1 = temp1 * aonv
+            temp = temp1 * root32
+            d3210 = temp * f321 * g310
+            d3222 = temp * f322 * g322
+            temp1 = temp1 * aonv
+            temp = 2.0 * temp1 * root44
+            d4410 = temp * f441 * g410
+            d4422 = temp * f442 * g422
+            temp1 = temp1 * aonv
+            temp = temp1 * root52
+            d5220 = temp * f522 * g520
+            d5232 = temp * f523 * g532
+            temp = 2.0 * temp1 * root54
+            d5421 = temp * f542 * g521
+            d5433 = temp * f543 * g533
+            xlamo = (mo + nodeo + nodeo - theta - theta) % twopi
+            xfact = mdot + dmdt + 2.0 * (nodedot + dnodt - rptim) - no
+            em = emo
+            emsq = emsqo
+        if irez == 1:
+            g200 = 1.0 + emsq * (-2.5 + 0.8125 * emsq)
+            g310 = 1.0 + 2.0 * emsq
+            g300 = 1.0 + emsq * (-6.0 + 6.60937 * emsq)
+            f220 = 0.75 * (1.0 + cosim) * (1.0 + cosim)
+            f311 = 0.9375 * sinim * sinim * (1.0 + 3.0 * cosim) - 0.75 * (1.0 + cosim)
+            f330 = 1.0 + cosim
+            f330 = 1.875 * f330 * f330 * f330
+            del1 = 3.0 * nm * nm * aonv * aonv
+            del2 = 2.0 * del1 * f220 * g200 * q22
+            del3 = 3.0 * del1 * f330 * g300 * q33 * aonv
+            del1 = del1 * f311 * g310 * q31 * aonv
+            xlamo = (mo + nodeo + argpo - theta) % twopi
+            xfact = mdot + xpidot - rptim + dmdt + domdt + dnodt - no
+        xli = xlamo
+        xni = no
+        atime = 0.0
+        nm = no + dndt
+    return (
+        em,
+        argpm,
+        inclm,
+        mm,
+        nm,
+        nodem,
+        irez,
+        atime,
+        d2201,
+        d2211,
+        d3210,
+        d3222,
+        d4410,
+        d4422,
+        d5220,
+        d5232,
+        d5421,
+        d5433,
+        dedt,
+        didt,
+        dmdt,
+        dndt,
+        dnodt,
+        domdt,
+        del1,
+        del2,
+        del3,
+        xfact,
+        xlamo,
+        xli,
+        xni,
+    )
+
+
+def _dspace(
+    irez,
+    d2201,
+    d2211,
+    d3210,
+    d3222,
+    d4410,
+    d4422,
+    d5220,
+    d5232,
+    d5421,
+    d5433,
+    dedt,
+    del1,
+    del2,
+    del3,
+    didt,
+    dmdt,
+    dnodt,
+    domdt,
+    argpo,
+    argpdot,
+    t,
+    tc,
+    gsto,
+    xfact,
+    xlamo,
+    no,
+    atime,
+    em,
+    argpm,
+    inclm,
+    xli,
+    mm,
+    xni,
+    nodem,
+    nm,
+):
+    fasx2 = 0.13130908
+    fasx4 = 2.8843198
+    fasx6 = 0.37448087
+    g22 = 5.7686396
+    g32 = 0.95240898
+    g44 = 1.8014998
+    g52 = 1.050833
+    g54 = 4.4108898
+    rptim = 0.0043752690880113
+    stepp = 720.0
+    stepn = -720.0
+    step2 = 259200.0
+    dndt = 0.0
+    theta = (gsto + tc * rptim) % twopi
+    em = em + dedt * t
+    inclm = inclm + didt * t
+    argpm = argpm + domdt * t
+    nodem = nodem + dnodt * t
+    mm = mm + dmdt * t
+    ft = 0.0
+    if irez != 0:
+        if atime == 0.0 or t * atime <= 0.0 or fabs(t) < fabs(atime):
+            atime = 0.0
+            xni = no
+            xli = xlamo
+        if t > 0.0:
+            delt = stepp
+        else:
+            delt = stepn
+        iretn = 381
+        while iretn == 381:
+            if irez != 2:
+                xndt = (
+                    del1 * sin(xli - fasx2)
+                    + del2 * sin(2.0 * (xli - fasx4))
+                    + del3 * sin(3.0 * (xli - fasx6))
+                )
+                xldot = xni + xfact
+                xnddt = (
+                    del1 * cos(xli - fasx2)
+                    + 2.0 * del2 * cos(2.0 * (xli - fasx4))
+                    + 3.0 * del3 * cos(3.0 * (xli - fasx6))
+                )
+                xnddt = xnddt * xldot
+            else:
+                xomi = argpo + argpdot * atime
+                x2omi = xomi + xomi
+                x2li = xli + xli
+                xndt = (
+                    d2201 * sin(x2omi + xli - g22)
+                    + d2211 * sin(xli - g22)
+                    + d3210 * sin(xomi + xli - g32)
+                    + d3222 * sin(-xomi + xli - g32)
+                    + d4410 * sin(x2omi + x2li - g44)
+                    + d4422 * sin(x2li - g44)
+                    + d5220 * sin(xomi + xli - g52)
+                    + d5232 * sin(-xomi + xli - g52)
+                    + d5421 * sin(xomi + x2li - g54)
+                    + d5433 * sin(-xomi + x2li - g54)
+                )
+                xldot = xni + xfact
+                xnddt = (
+                    d2201 * cos(x2omi + xli - g22)
+                    + d2211 * cos(xli - g22)
+                    + d3210 * cos(xomi + xli - g32)
+                    + d3222 * cos(-xomi + xli - g32)
+                    + d5220 * cos(xomi + xli - g52)
+                    + d5232 * cos(-xomi + xli - g52)
+                    + 2.0
+                    * (
+                        d4410 * cos(x2omi + x2li - g44)
+                        + d4422 * cos(x2li - g44)
+                        + d5421 * cos(xomi + x2li - g54)
+                        + d5433 * cos(-xomi + x2li - g54)
+                    )
+                )
+                xnddt = xnddt * xldot
+            if fabs(t - atime) >= stepp:
+                iretn = 381
+            else:
+                ft = t - atime
+                iretn = 0
+            if iretn == 381:
+                xli = xli + xldot * delt + xndt * step2
+                xni = xni + xndt * delt + xnddt * step2
+                atime = atime + delt
+        nm = xni + xndt * ft + xnddt * ft * ft * 0.5
+        xl = xli + xldot * ft + xndt * ft * ft * 0.5
+        if irez != 1:
+            mm = xl - 2.0 * nodem + 2.0 * theta
+            dndt = nm - no
+        else:
+            mm = xl - nodem - argpm + theta
+            dndt = nm - no
+        nm = no + dndt
+    return (atime, em, argpm, inclm, xli, mm, xni, nodem, dndt, nm)
+
+
+def _initl(xke, j2, ecco, epoch, inclo, no, method, opsmode):
+    x2o3 = 2.0 / 3.0
+    eccsq = ecco * ecco
+    omeosq = 1.0 - eccsq
+    rteosq = sqrt(omeosq)
+    cosio = cos(inclo)
+    cosio2 = cosio * cosio
+    ak = pow(xke / no, x2o3)
+    d1 = 0.75 * j2 * (3.0 * cosio2 - 1.0) / (rteosq * omeosq)
+    del_ = d1 / (ak * ak)
+    adel = ak * (1.0 - del_ * del_ - del_ * (1.0 / 3.0 + 134.0 * del_ * del_ / 81.0))
+    del_ = d1 / (adel * adel)
+    no = no / (1.0 + del_)
+    ao = pow(xke / no, x2o3)
+    sinio = sin(inclo)
+    po = ao * omeosq
+    con42 = 1.0 - 5.0 * cosio2
+    con41 = -con42 - cosio2 - cosio2
+    ainv = 1.0 / ao
+    posq = po * po
+    rp = ao * (1.0 - ecco)
+    method = "n"
+    if opsmode == "a":
+        ts70 = epoch - 7305.0
+        ds70 = (ts70 + 1e-08) // 1.0
+        tfrac = ts70 - ds70
+        c1 = 0.017202791694070362
+        thgr70 = 1.7321343856509375
+        fk5r = 5.075514194322695e-15
+        c1p2p = c1 + twopi
+        gsto = (thgr70 + c1 * ds70 + c1p2p * tfrac + ts70 * ts70 * fk5r) % twopi
+        if gsto < 0.0:
+            gsto = gsto + twopi
+    else:
+        gsto = _gstime(epoch + 2433281.5)
+    return (
+        no,
+        method,
+        ainv,
+        ao,
+        con41,
+        con42,
+        cosio,
+        cosio2,
+        eccsq,
+        omeosq,
+        posq,
+        rp,
+        rteosq,
+        sinio,
+        gsto,
+    )
+
+
+def sgp4init(
+    whichconst,
+    opsmode,
+    satn,
+    epoch,
+    xbstar,
+    xndot,
+    xnddot,
+    xecco,
+    xargpo,
+    xinclo,
+    xmo,
+    xno_kozai,
+    xnodeo,
+    satrec,
+):
+    temp4 = 1.5e-12
+    satrec.isimp = 0
+    satrec.method = "n"
+    satrec.aycof = 0.0
+    satrec.con41 = 0.0
+    satrec.cc1 = 0.0
+    satrec.cc4 = 0.0
+    satrec.cc5 = 0.0
+    satrec.d2 = 0.0
+    satrec.d3 = 0.0
+    satrec.d4 = 0.0
+    satrec.delmo = 0.0
+    satrec.eta = 0.0
+    satrec.argpdot = 0.0
+    satrec.omgcof = 0.0
+    satrec.sinmao = 0.0
+    satrec.t = 0.0
+    satrec.t2cof = 0.0
+    satrec.t3cof = 0.0
+    satrec.t4cof = 0.0
+    satrec.t5cof = 0.0
+    satrec.x1mth2 = 0.0
+    satrec.x7thm1 = 0.0
+    satrec.mdot = 0.0
+    satrec.nodedot = 0.0
+    satrec.xlcof = 0.0
+    satrec.xmcof = 0.0
+    satrec.nodecf = 0.0
+    satrec.irez = 0
+    satrec.d2201 = 0.0
+    satrec.d2211 = 0.0
+    satrec.d3210 = 0.0
+    satrec.d3222 = 0.0
+    satrec.d4410 = 0.0
+    satrec.d4422 = 0.0
+    satrec.d5220 = 0.0
+    satrec.d5232 = 0.0
+    satrec.d5421 = 0.0
+    satrec.d5433 = 0.0
+    satrec.dedt = 0.0
+    satrec.del1 = 0.0
+    satrec.del2 = 0.0
+    satrec.del3 = 0.0
+    satrec.didt = 0.0
+    satrec.dmdt = 0.0
+    satrec.dnodt = 0.0
+    satrec.domdt = 0.0
+    satrec.e3 = 0.0
+    satrec.ee2 = 0.0
+    satrec.peo = 0.0
+    satrec.pgho = 0.0
+    satrec.pho = 0.0
+    satrec.pinco = 0.0
+    satrec.plo = 0.0
+    satrec.se2 = 0.0
+    satrec.se3 = 0.0
+    satrec.sgh2 = 0.0
+    satrec.sgh3 = 0.0
+    satrec.sgh4 = 0.0
+    satrec.sh2 = 0.0
+    satrec.sh3 = 0.0
+    satrec.si2 = 0.0
+    satrec.si3 = 0.0
+    satrec.sl2 = 0.0
+    satrec.sl3 = 0.0
+    satrec.sl4 = 0.0
+    satrec.gsto = 0.0
+    satrec.xfact = 0.0
+    satrec.xgh2 = 0.0
+    satrec.xgh3 = 0.0
+    satrec.xgh4 = 0.0
+    satrec.xh2 = 0.0
+    satrec.xh3 = 0.0
+    satrec.xi2 = 0.0
+    satrec.xi3 = 0.0
+    satrec.xl2 = 0.0
+    satrec.xl3 = 0.0
+    satrec.xl4 = 0.0
+    satrec.xlamo = 0.0
+    satrec.zmol = 0.0
+    satrec.zmos = 0.0
+    satrec.atime = 0.0
+    satrec.xli = 0.0
+    satrec.xni = 0.0
+    (
+        satrec.tumin,
+        satrec.mu,
+        satrec.radiusearthkm,
+        satrec.xke,
+        satrec.j2,
+        satrec.j3,
+        satrec.j4,
+        satrec.j3oj2,
+    ) = whichconst
+    if isinstance(satn, int):
+        satn = str(satn)
+    satrec.error = 0
+    satrec.operationmode = opsmode
+    satrec.satnum_str = satn
+    satrec.classification = "U"
+    satrec.bstar = xbstar
+    satrec.ndot = xndot
+    satrec.nddot = xnddot
+    satrec.ecco = xecco
+    satrec.argpo = xargpo
+    satrec.inclo = xinclo
+    satrec.mo = xmo
+    satrec.no_kozai = xno_kozai
+    satrec.nodeo = xnodeo
+    satrec.am = 0.0
+    satrec.em = 0.0
+    satrec.im = 0.0
+    satrec.Om = 0.0
+    satrec.mm = 0.0
+    satrec.nm = 0.0
+    ss = 78.0 / satrec.radiusearthkm + 1.0
+    qzms2ttemp = (120.0 - 78.0) / satrec.radiusearthkm
+    qzms2t = qzms2ttemp * qzms2ttemp * qzms2ttemp * qzms2ttemp
+    x2o3 = 2.0 / 3.0
+    satrec.init = "y"
+    satrec.t = 0.0
+    (
+        satrec.no_unkozai,
+        method,
+        ainv,
+        ao,
+        satrec.con41,
+        con42,
+        cosio,
+        cosio2,
+        eccsq,
+        omeosq,
+        posq,
+        rp,
+        rteosq,
+        sinio,
+        satrec.gsto,
+    ) = _initl(
+        satrec.xke,
+        satrec.j2,
+        satrec.ecco,
+        epoch,
+        satrec.inclo,
+        satrec.no_kozai,
+        satrec.method,
+        satrec.operationmode,
+    )
+    satrec.a = pow(satrec.no_unkozai * satrec.tumin, -2.0 / 3.0)
+    satrec.alta = satrec.a * (1.0 + satrec.ecco) - 1.0
+    satrec.altp = satrec.a * (1.0 - satrec.ecco) - 1.0
+    if omeosq >= 0.0 or satrec.no_unkozai >= 0.0:
+        satrec.isimp = 0
+        if rp < 220.0 / satrec.radiusearthkm + 1.0:
+            satrec.isimp = 1
+        sfour = ss
+        qzms24 = qzms2t
+        perige = (rp - 1.0) * satrec.radiusearthkm
+        if perige < 156.0:
+            sfour = perige - 78.0
+            if perige < 98.0:
+                sfour = 20.0
+            qzms24temp = (120.0 - sfour) / satrec.radiusearthkm
+            qzms24 = qzms24temp * qzms24temp * qzms24temp * qzms24temp
+            sfour = sfour / satrec.radiusearthkm + 1.0
+        pinvsq = 1.0 / posq
+        tsi = 1.0 / (ao - sfour)
+        satrec.eta = ao * satrec.ecco * tsi
+        etasq = satrec.eta * satrec.eta
+        eeta = satrec.ecco * satrec.eta
+        psisq = fabs(1.0 - etasq)
+        coef = qzms24 * pow(tsi, 4.0)
+        coef1 = coef / pow(psisq, 3.5)
+        cc2 = (
+            coef1
+            * satrec.no_unkozai
+            * (
+                ao * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq))
+                + 0.375
+                * satrec.j2
+                * tsi
+                / psisq
+                * satrec.con41
+                * (8.0 + 3.0 * etasq * (8.0 + etasq))
+            )
+        )
+        satrec.cc1 = satrec.bstar * cc2
+        cc3 = 0.0
+        if satrec.ecco > 0.0001:
+            cc3 = (
+                -2.0
+                * coef
+                * tsi
+                * satrec.j3oj2
+                * satrec.no_unkozai
+                * sinio
+                / satrec.ecco
+            )
+        satrec.x1mth2 = 1.0 - cosio2
+        satrec.cc4 = (
+            2.0
+            * satrec.no_unkozai
+            * coef1
+            * ao
+            * omeosq
+            * (
+                satrec.eta * (2.0 + 0.5 * etasq)
+                + satrec.ecco * (0.5 + 2.0 * etasq)
+                - satrec.j2
+                * tsi
+                / (ao * psisq)
+                * (
+                    -3.0
+                    * satrec.con41
+                    * (1.0 - 2.0 * eeta + etasq * (1.5 - 0.5 * eeta))
+                    + 0.75
+                    * satrec.x1mth2
+                    * (2.0 * etasq - eeta * (1.0 + etasq))
+                    * cos(2.0 * satrec.argpo)
+                )
+            )
+        )
+        satrec.cc5 = (
+            2.0 * coef1 * ao * omeosq * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
+        )
+        cosio4 = cosio2 * cosio2
+        temp1 = 1.5 * satrec.j2 * pinvsq * satrec.no_unkozai
+        temp2 = 0.5 * temp1 * satrec.j2 * pinvsq
+        temp3 = -0.46875 * satrec.j4 * pinvsq * pinvsq * satrec.no_unkozai
+        satrec.mdot = (
+            satrec.no_unkozai
+            + 0.5 * temp1 * rteosq * satrec.con41
+            + 0.0625 * temp2 * rteosq * (13.0 - 78.0 * cosio2 + 137.0 * cosio4)
+        )
+        satrec.argpdot = (
+            -0.5 * temp1 * con42
+            + 0.0625 * temp2 * (7.0 - 114.0 * cosio2 + 395.0 * cosio4)
+            + temp3 * (3.0 - 36.0 * cosio2 + 49.0 * cosio4)
+        )
+        xhdot1 = -temp1 * cosio
+        satrec.nodedot = (
+            xhdot1
+            + (0.5 * temp2 * (4.0 - 19.0 * cosio2) + 2.0 * temp3 * (3.0 - 7.0 * cosio2))
+            * cosio
+        )
+        xpidot = satrec.argpdot + satrec.nodedot
+        satrec.omgcof = satrec.bstar * cc3 * cos(satrec.argpo)
+        satrec.xmcof = 0.0
+        if satrec.ecco > 0.0001:
+            satrec.xmcof = -x2o3 * coef * satrec.bstar / eeta
+        satrec.nodecf = 3.5 * omeosq * xhdot1 * satrec.cc1
+        satrec.t2cof = 1.5 * satrec.cc1
+        if fabs(cosio + 1.0) > 1.5e-12:
+            satrec.xlcof = (
+                -0.25 * satrec.j3oj2 * sinio * (3.0 + 5.0 * cosio) / (1.0 + cosio)
+            )
+        else:
+            satrec.xlcof = -0.25 * satrec.j3oj2 * sinio * (3.0 + 5.0 * cosio) / temp4
+        satrec.aycof = -0.5 * satrec.j3oj2 * sinio
+        delmotemp = 1.0 + satrec.eta * cos(satrec.mo)
+        satrec.delmo = delmotemp * delmotemp * delmotemp
+        satrec.sinmao = sin(satrec.mo)
+        satrec.x7thm1 = 7.0 * cosio2 - 1.0
+        if 2 * pi / satrec.no_unkozai >= 225.0:
+            satrec.method = "d"
+            satrec.isimp = 1
+            tc = 0.0
+            inclm = satrec.inclo
+            (
+                snodm,
+                cnodm,
+                sinim,
+                cosim,
+                sinomm,
+                cosomm,
+                day,
+                satrec.e3,
+                satrec.ee2,
+                em,
+                emsq,
+                gam,
+                satrec.peo,
+                satrec.pgho,
+                satrec.pho,
+                satrec.pinco,
+                satrec.plo,
+                rtemsq,
+                satrec.se2,
+                satrec.se3,
+                satrec.sgh2,
+                satrec.sgh3,
+                satrec.sgh4,
+                satrec.sh2,
+                satrec.sh3,
+                satrec.si2,
+                satrec.si3,
+                satrec.sl2,
+                satrec.sl3,
+                satrec.sl4,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                ss1,
+                ss2,
+                ss3,
+                ss4,
+                ss5,
+                ss6,
+                ss7,
+                sz1,
+                sz2,
+                sz3,
+                sz11,
+                sz12,
+                sz13,
+                sz21,
+                sz22,
+                sz23,
+                sz31,
+                sz32,
+                sz33,
+                satrec.xgh2,
+                satrec.xgh3,
+                satrec.xgh4,
+                satrec.xh2,
+                satrec.xh3,
+                satrec.xi2,
+                satrec.xi3,
+                satrec.xl2,
+                satrec.xl3,
+                satrec.xl4,
+                nm,
+                z1,
+                z2,
+                z3,
+                z11,
+                z12,
+                z13,
+                z21,
+                z22,
+                z23,
+                z31,
+                z32,
+                z33,
+                satrec.zmol,
+                satrec.zmos,
+            ) = _dscom(
+                epoch,
+                satrec.ecco,
+                satrec.argpo,
+                tc,
+                satrec.inclo,
+                satrec.nodeo,
+                satrec.no_unkozai,
+                satrec.e3,
+                satrec.ee2,
+                satrec.peo,
+                satrec.pgho,
+                satrec.pho,
+                satrec.pinco,
+                satrec.plo,
+                satrec.se2,
+                satrec.se3,
+                satrec.sgh2,
+                satrec.sgh3,
+                satrec.sgh4,
+                satrec.sh2,
+                satrec.sh3,
+                satrec.si2,
+                satrec.si3,
+                satrec.sl2,
+                satrec.sl3,
+                satrec.sl4,
+                satrec.xgh2,
+                satrec.xgh3,
+                satrec.xgh4,
+                satrec.xh2,
+                satrec.xh3,
+                satrec.xi2,
+                satrec.xi3,
+                satrec.xl2,
+                satrec.xl3,
+                satrec.xl4,
+                satrec.zmol,
+                satrec.zmos,
+            )
+            satrec.ecco, satrec.inclo, satrec.nodeo, satrec.argpo, satrec.mo = _dpper(
+                satrec,
+                inclm,
+                satrec.init,
+                satrec.ecco,
+                satrec.inclo,
+                satrec.nodeo,
+                satrec.argpo,
+                satrec.mo,
+                satrec.operationmode,
+            )
+            argpm = 0.0
+            nodem = 0.0
+            mm = 0.0
+            (
+                em,
+                argpm,
+                inclm,
+                mm,
+                nm,
+                nodem,
+                satrec.irez,
+                satrec.atime,
+                satrec.d2201,
+                satrec.d2211,
+                satrec.d3210,
+                satrec.d3222,
+                satrec.d4410,
+                satrec.d4422,
+                satrec.d5220,
+                satrec.d5232,
+                satrec.d5421,
+                satrec.d5433,
+                satrec.dedt,
+                satrec.didt,
+                satrec.dmdt,
+                dndt,
+                satrec.dnodt,
+                satrec.domdt,
+                satrec.del1,
+                satrec.del2,
+                satrec.del3,
+                satrec.xfact,
+                satrec.xlamo,
+                satrec.xli,
+                satrec.xni,
+            ) = _dsinit(
+                satrec.xke,
+                cosim,
+                emsq,
+                satrec.argpo,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                sinim,
+                ss1,
+                ss2,
+                ss3,
+                ss4,
+                ss5,
+                sz1,
+                sz3,
+                sz11,
+                sz13,
+                sz21,
+                sz23,
+                sz31,
+                sz33,
+                satrec.t,
+                tc,
+                satrec.gsto,
+                satrec.mo,
+                satrec.mdot,
+                satrec.no_unkozai,
+                satrec.nodeo,
+                satrec.nodedot,
+                xpidot,
+                z1,
+                z3,
+                z11,
+                z13,
+                z21,
+                z23,
+                z31,
+                z33,
+                satrec.ecco,
+                eccsq,
+                em,
+                argpm,
+                inclm,
+                mm,
+                nm,
+                nodem,
+                satrec.irez,
+                satrec.atime,
+                satrec.d2201,
+                satrec.d2211,
+                satrec.d3210,
+                satrec.d3222,
+                satrec.d4410,
+                satrec.d4422,
+                satrec.d5220,
+                satrec.d5232,
+                satrec.d5421,
+                satrec.d5433,
+                satrec.dedt,
+                satrec.didt,
+                satrec.dmdt,
+                satrec.dnodt,
+                satrec.domdt,
+                satrec.del1,
+                satrec.del2,
+                satrec.del3,
+                satrec.xfact,
+                satrec.xlamo,
+                satrec.xli,
+                satrec.xni,
+            )
+        if satrec.isimp != 1:
+            cc1sq = satrec.cc1 * satrec.cc1
+            satrec.d2 = 4.0 * ao * tsi * cc1sq
+            temp = satrec.d2 * tsi * satrec.cc1 / 3.0
+            satrec.d3 = (17.0 * ao + sfour) * temp
+            satrec.d4 = 0.5 * temp * ao * tsi * (221.0 * ao + 31.0 * sfour) * satrec.cc1
+            satrec.t3cof = satrec.d2 + 2.0 * cc1sq
+            satrec.t4cof = 0.25 * (
+                3.0 * satrec.d3 + satrec.cc1 * (12.0 * satrec.d2 + 10.0 * cc1sq)
+            )
+            satrec.t5cof = 0.2 * (
+                3.0 * satrec.d4
+                + 12.0 * satrec.cc1 * satrec.d3
+                + 6.0 * satrec.d2 * satrec.d2
+                + 15.0 * cc1sq * (2.0 * satrec.d2 + cc1sq)
+            )
+    sgp4(satrec, 0.0, whichconst)
+    satrec.init = "n"
+    return true
+
+
+def sgp4(satrec, tsince, whichconst=None):
+    mrt = 0.0
+    temp4 = 1.5e-12
+    twopi = 2.0 * pi
+    x2o3 = 2.0 / 3.0
+    vkmpersec = satrec.radiusearthkm * satrec.xke / 60.0
+    satrec.t = tsince
+    satrec.error = 0
+    satrec.error_message = None
+    xmdf = satrec.mo + satrec.mdot * satrec.t
+    argpdf = satrec.argpo + satrec.argpdot * satrec.t
+    nodedf = satrec.nodeo + satrec.nodedot * satrec.t
+    argpm = argpdf
+    mm = xmdf
+    t2 = satrec.t * satrec.t
+    nodem = nodedf + satrec.nodecf * t2
+    tempa = 1.0 - satrec.cc1 * satrec.t
+    tempe = satrec.bstar * satrec.cc4 * satrec.t
+    templ = satrec.t2cof * t2
+    if satrec.isimp != 1:
+        delomg = satrec.omgcof * satrec.t
+        delmtemp = 1.0 + satrec.eta * cos(xmdf)
+        delm = satrec.xmcof * (delmtemp * delmtemp * delmtemp - satrec.delmo)
+        temp = delomg + delm
+        mm = xmdf + temp
+        argpm = argpdf - temp
+        t3 = t2 * satrec.t
+        t4 = t3 * satrec.t
+        tempa = tempa - satrec.d2 * t2 - satrec.d3 * t3 - satrec.d4 * t4
+        tempe = tempe + satrec.bstar * satrec.cc5 * (sin(mm) - satrec.sinmao)
+        templ = (
+            templ + satrec.t3cof * t3 + t4 * (satrec.t4cof + satrec.t * satrec.t5cof)
+        )
+    nm = satrec.no_unkozai
+    em = satrec.ecco
+    inclm = satrec.inclo
+    if satrec.method == "d":
+        tc = satrec.t
+        atime, em, argpm, inclm, xli, mm, xni, nodem, dndt, nm = _dspace(
+            satrec.irez,
+            satrec.d2201,
+            satrec.d2211,
+            satrec.d3210,
+            satrec.d3222,
+            satrec.d4410,
+            satrec.d4422,
+            satrec.d5220,
+            satrec.d5232,
+            satrec.d5421,
+            satrec.d5433,
+            satrec.dedt,
+            satrec.del1,
+            satrec.del2,
+            satrec.del3,
+            satrec.didt,
+            satrec.dmdt,
+            satrec.dnodt,
+            satrec.domdt,
+            satrec.argpo,
+            satrec.argpdot,
+            satrec.t,
+            tc,
+            satrec.gsto,
+            satrec.xfact,
+            satrec.xlamo,
+            satrec.no_unkozai,
+            satrec.atime,
+            em,
+            argpm,
+            inclm,
+            satrec.xli,
+            mm,
+            satrec.xni,
+            nodem,
+            nm,
+        )
+    if nm <= 0.0:
+        satrec.error_message = "mean motion {0:f} is less than zero".format(nm)
+        satrec.error = 2
+        return (false, false)
+    am = pow(satrec.xke / nm, x2o3) * tempa * tempa
+    nm = satrec.xke / pow(am, 1.5)
+    em = em - tempe
+    if em >= 1.0 or em < -0.001:
+        satrec.error_message = (
+            "mean eccentricity {0:f} not within range 0.0 <= e < 1.0".format(em)
+        )
+        satrec.error = 1
+        return (false, false)
+    if em < 1e-06:
+        em = 1e-06
+    mm = mm + satrec.no_unkozai * templ
+    xlm = mm + argpm + nodem
+    emsq = em * em
+    temp = 1.0 - emsq
+    nodem = nodem % twopi if nodem >= 0.0 else -(-nodem % twopi)
+    argpm = argpm % twopi
+    xlm = xlm % twopi
+    mm = (xlm - argpm - nodem) % twopi
+    satrec.am = am
+    satrec.em = em
+    satrec.im = inclm
+    satrec.Om = nodem
+    satrec.om = argpm
+    satrec.mm = mm
+    satrec.nm = nm
+    sinim = sin(inclm)
+    cosim = cos(inclm)
+    ep = em
+    xincp = inclm
+    argpp = argpm
+    nodep = nodem
+    mp = mm
+    sinip = sinim
+    cosip = cosim
+    if satrec.method == "d":
+        ep, xincp, nodep, argpp, mp = _dpper(
+            satrec, satrec.inclo, "n", ep, xincp, nodep, argpp, mp, satrec.operationmode
+        )
+        if xincp < 0.0:
+            xincp = -xincp
+            nodep = nodep + pi
+            argpp = argpp - pi
+        if ep < 0.0 or ep > 1.0:
+            satrec.error_message = (
+                "perturbed eccentricity {0:f} not within range 0.0 <= e <= 1.0".format(
+                    ep
+                )
+            )
+            satrec.error = 3
+            return (false, false)
+    if satrec.method == "d":
+        sinip = sin(xincp)
+        cosip = cos(xincp)
+        satrec.aycof = -0.5 * satrec.j3oj2 * sinip
+        if fabs(cosip + 1.0) > 1.5e-12:
+            satrec.xlcof = (
+                -0.25 * satrec.j3oj2 * sinip * (3.0 + 5.0 * cosip) / (1.0 + cosip)
+            )
+        else:
+            satrec.xlcof = -0.25 * satrec.j3oj2 * sinip * (3.0 + 5.0 * cosip) / temp4
+    axnl = ep * cos(argpp)
+    temp = 1.0 / (am * (1.0 - ep * ep))
+    aynl = ep * sin(argpp) + temp * satrec.aycof
+    xl = mp + argpp + nodep + temp * satrec.xlcof * axnl
+    u = (xl - nodep) % twopi
+    eo1 = u
+    tem5 = 9999.9
+    ktr = 1
+    while fabs(tem5) >= 1e-12 and ktr <= 10:
+        sineo1 = sin(eo1)
+        coseo1 = cos(eo1)
+        tem5 = 1.0 - coseo1 * axnl - sineo1 * aynl
+        tem5 = (u - aynl * coseo1 + axnl * sineo1 - eo1) / tem5
+        if fabs(tem5) >= 0.95:
+            tem5 = 0.95 if tem5 > 0.0 else -0.95
+        eo1 = eo1 + tem5
+        ktr = ktr + 1
+    ecose = axnl * coseo1 + aynl * sineo1
+    esine = axnl * sineo1 - aynl * coseo1
+    el2 = axnl * axnl + aynl * aynl
+    pl = am * (1.0 - el2)
+    if pl < 0.0:
+        satrec.error_message = "semilatus rectum {0:f} is less than zero".format(pl)
+        satrec.error = 4
+        return (false, false)
+    else:
+        rl = am * (1.0 - ecose)
+        rdotl = sqrt(am) * esine / rl
+        rvdotl = sqrt(pl) / rl
+        betal = sqrt(1.0 - el2)
+        temp = esine / (1.0 + betal)
+        sinu = am / rl * (sineo1 - aynl - axnl * temp)
+        cosu = am / rl * (coseo1 - axnl + aynl * temp)
+        su = atan2(sinu, cosu)
+        sin2u = (cosu + cosu) * sinu
+        cos2u = 1.0 - 2.0 * sinu * sinu
+        temp = 1.0 / pl
+        temp1 = 0.5 * satrec.j2 * temp
+        temp2 = temp1 * temp
+        if satrec.method == "d":
+            cosisq = cosip * cosip
+            satrec.con41 = 3.0 * cosisq - 1.0
+            satrec.x1mth2 = 1.0 - cosisq
+            satrec.x7thm1 = 7.0 * cosisq - 1.0
+        mrt = (
+            rl * (1.0 - 1.5 * temp2 * betal * satrec.con41)
+            + 0.5 * temp1 * satrec.x1mth2 * cos2u
+        )
+        su = su - 0.25 * temp2 * satrec.x7thm1 * sin2u
+        xnode = nodep + 1.5 * temp2 * cosip * sin2u
+        xinc = xincp + 1.5 * temp2 * cosip * sinip * cos2u
+        mvt = rdotl - nm * temp1 * satrec.x1mth2 * sin2u / satrec.xke
+        rvdot = (
+            rvdotl
+            + nm * temp1 * (satrec.x1mth2 * cos2u + 1.5 * satrec.con41) / satrec.xke
+        )
+        sinsu = sin(su)
+        cossu = cos(su)
+        snod = sin(xnode)
+        cnod = cos(xnode)
+        sini = sin(xinc)
+        cosi = cos(xinc)
+        xmx = -snod * cosi
+        xmy = cnod * cosi
+        ux = xmx * sinsu + cnod * cossu
+        uy = xmy * sinsu + snod * cossu
+        uz = sini * sinsu
+        vx = xmx * cossu - cnod * sinsu
+        vy = xmy * cossu - snod * sinsu
+        vz = sini * cossu
+        _mr = mrt * satrec.radiusearthkm
+        r = (_mr * ux, _mr * uy, _mr * uz)
+        v = (
+            (mvt * ux + rvdot * vx) * vkmpersec,
+            (mvt * uy + rvdot * vy) * vkmpersec,
+            (mvt * uz + rvdot * vz) * vkmpersec,
+        )
+    if mrt < 1.0:
+        satrec.error_message = (
+            "mrt {0:f} is less than 1.0 indicating the satellite has decayed".format(
+                mrt
+            )
+        )
+        satrec.error = 6
+    return (r, v)
+
+
+def gstime(jdut1):
+    tut1 = (jdut1 - 2451545.0) / 36525.0
+    temp = (
+        -6.2e-06 * tut1 * tut1 * tut1
+        + 0.093104 * tut1 * tut1
+        + (876600.0 * 3600 + 8640184.812866) * tut1
+        + 67310.54841
+    )
+    temp = temp * deg2rad / 240.0 % twopi
+    if temp < 0.0:
+        temp += twopi
+    return temp
+
+
+_gstime = gstime
+
+
+def getgravconst(whichconst):
+    if whichconst == "wgs72old":
+        mu = 398600.79964
+        radiusearthkm = 6378.135
+        xke = 0.0743669161
+        tumin = 1.0 / xke
+        j2 = 0.001082616
+        j3 = -2.53881e-06
+        j4 = -1.65597e-06
+        j3oj2 = j3 / j2
+    elif whichconst == "wgs72":
+        mu = 398600.8
+        radiusearthkm = 6378.135
+        xke = 60.0 / sqrt(radiusearthkm * radiusearthkm * radiusearthkm / mu)
+        tumin = 1.0 / xke
+        j2 = 0.001082616
+        j3 = -2.53881e-06
+        j4 = -1.65597e-06
+        j3oj2 = j3 / j2
+    elif whichconst == "wgs84":
+        mu = 398600.5
+        radiusearthkm = 6378.137
+        xke = 60.0 / sqrt(radiusearthkm * radiusearthkm * radiusearthkm / mu)
+        tumin = 1.0 / xke
+        j2 = 0.00108262998905
+        j3 = -2.53215306e-06
+        j4 = -1.61098761e-06
+        j3oj2 = j3 / j2
+    return (tumin, mu, radiusearthkm, xke, j2, j3, j4, j3oj2)
+
 
 if __name__ == "__main__":
     window = tk.Tk()
