@@ -13,7 +13,7 @@ from tkinter import messagebox
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 1, 0)
+VERSION = (1, 1, 1)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -55,7 +55,7 @@ class Clock:
         self.root = root
         root.title("HAM-clock")
         root.geometry("800x480")
-        root.attributes("-fullscreen", True)
+        root.after(500, lambda: root.attributes("-fullscreen", True))
         root.bind("<Escape>", lambda event: root.destroy())
         root.bind("<F11>", self.toggle)
         self.panel = tk.Canvas(root, bg="#07121c", highlightthickness=0, cursor="")
