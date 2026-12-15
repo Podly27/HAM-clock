@@ -22,7 +22,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 6, 0)
+VERSION = (1, 7, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -69,6 +69,23 @@ def readings(now):
 
 
 CONFIG = Path.home() / ".config/ham-clock/layout.json"
+CALL_FILE = CONFIG.with_name("callsign.txt")
+CALL_LIMIT = 16
+CALL_ROWS = ("1234567890", "QWERTYUIOP", "ASDFGHJKL/", "ZXCVBNM-.")
+
+
+def load_callsign(path):
+    try:
+        value = path.read_text().strip().upper()
+    except (OSError, UnicodeError):
+        return ""
+    return (
+        value
+        if len(value) <= CALL_LIMIT and all(c in "".join(CALL_ROWS) for c in value)
+        else ""
+    )
+
+
 SKIN_CONFIG = CONFIG.with_name("skin.txt")
 # Stable key: title, background, panel, main ink, accent, radio motif.
 SKINS = {
@@ -268,6 +285,7 @@ class Clock:
         self.version = "v" + ".".join(map(str, VERSION))
         self.notice = ""
         self.count, self.slots = load_layout(CONFIG)
+        self.callsign = load_callsign(CALL_FILE)
         self.skin = load_skin(SKIN_CONFIG)
         self.preview = self.skin or next(iter(SKINS))
         self.index = 0
@@ -473,7 +491,67 @@ class Clock:
         if self.screen == "map" and 120 <= y < 420:
             self.map_select(event)
 
+    def callsign_view(self):
+        self.text(
+            320, 150, self.draft or "Zadejte volací značku", 29, ACCENT, 600, True
+        )
+        self.text(716, 150, f"{len(self.draft)} / {CALL_LIMIT}", 17)
+        for row, keys in enumerate(CALL_ROWS):
+            for col, key in enumerate(keys):
+                self.button(
+                    10 + 78 * col,
+                    180 + 57 * row,
+                    78,
+                    57,
+                    key,
+                    lambda k=key: self.type_call(k),
+                )
+        self.button(10, 408, 170, 68, "Zrušit", lambda: self.show("menu"))
+        self.button(180, 408, 180, 68, "Vymazat", lambda: self.type_call("clear"))
+        self.button(360, 408, 180, 68, "Smazat znak", lambda: self.type_call("back"))
+        self.button(540, 408, 250, 68, "Uložit", self.save_callsign, "#146761")
+
+    def type_call(self, key):
+        if key == "clear":
+            self.draft = ""
+        elif key == "back":
+            self.draft = self.draft[:-1]
+        elif len(self.draft) < CALL_LIMIT:
+            self.draft += key
+        self.draw()
+
+    def save_callsign(self):
+        try:
+            CALL_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CALL_FILE.with_suffix(".tmp")
+            tmp.write_text(self.draft)
+            tmp.replace(CALL_FILE)
+        except OSError:
+            self.notice = "Značku nelze uložit"
+            self.draw()
+            return
+        self.callsign = self.draft
+        self.notice = ""
+        self.hide_menu()
+
+    def header_details(self, now, date_color, subtitle_color, subtitle):
+        self.text(
+            542, 30 if self.callsign else 44, readings(now)[1], 24, date_color, 326
+        )
+        if self.callsign:
+            self.text(542, 66, self.callsign, 29, WHITE, 326, True)
+        self.text(
+            542,
+            99 if self.callsign else 81,
+            self.light.error or self.notice or subtitle,
+            15,
+            subtitle_color,
+            330,
+        )
+
     def show(self, screen):
+        if screen == "callsign":
+            self.draft = self.callsign
         if screen == "palette":
             rgb = bytes.fromhex(resolve_color(self.slots[self.index][2])[1:])
             self.hsv = list(colorsys.rgb_to_hsv(*(c / 255 for c in rgb)))
@@ -562,15 +640,7 @@ class Clock:
         self.box(0, 0, 800, 480, bg)
         self.box(0, 0, 800, 118, face)
         self.text(184, 58, now.strftime("%H:%M:%S"), 64, ink, 340, True)
-        self.text(540, 44, readings(now)[1], 24, WHITE, 330)
-        self.text(
-            540,
-            80,
-            self.light.error or self.notice or "MÍSTNÍ ČAS   /   " + title.upper(),
-            15,
-            ink,
-            330,
-        )
+        self.header_details(now, WHITE, ink, "MÍSTNÍ ČAS   /   " + title.upper())
         for y in (45, 59, 73):
             self.box(736, y, 38, 4, ink)
         self.box(0, 118, 800, 2, ink)
@@ -658,17 +728,9 @@ class Clock:
     def header(self, now):
         self.panel.addtag_all("existing")
         self.box(0, 0, 800, 118, "#0c2030")
-        time, date = readings(now)
+        time, _ = readings(now)
         self.text(188, 58, time, 69, WHITE, 350, True)
-        self.text(542, 44, date, 25, ACCENT, 326)
-        self.text(
-            542,
-            81,
-            self.light.error or self.notice or "MÍSTNÍ ČAS   ·   HAM-clock",
-            15,
-            "#a3bdcf",
-            330,
-        )
+        self.header_details(now, ACCENT, "#a3bdcf", "MÍSTNÍ ČAS   ·   HAM-clock")
         for y in (45, 59, 73):
             self.box(736, y, 38, 4, ACCENT)
         self.panel.addtag_withtag("header", "!existing")
@@ -717,6 +779,8 @@ class Clock:
             self.button(8, 402, 784, 72, "Zpět na mapu", lambda: self.show("map"))
         elif self.screen == "brightness":
             self.brightness_view()
+        elif self.screen == "callsign":
+            self.callsign_view()
         elif self.screen == "menu":
             actions = [
                 ("Vzhled", "appearance"),
@@ -725,13 +789,14 @@ class Clock:
                 ("Restartovat", "reboot"),
                 ("Vypnout", "poweroff"),
                 ("Zavřít hodiny", "close"),
+                ("Moje značka", "callsign"),
                 ("Zpět k hodinám", "home"),
             ]
             for i, (label, action) in enumerate(actions):
                 self.button(
                     8 + i % 2 * 392,
                     126 + i // 2 * 87,
-                    784 if action == "home" else 392,
+                    392,
                     87,
                     label,
                     (

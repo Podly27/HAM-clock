@@ -169,3 +169,24 @@ class SkinTests(unittest.TestCase):
         self.assertEqual(view.preview, keys[0])
         clock.Clock.browse(view, None)
         self.assertNotEqual(view.preview, keys[0])
+
+
+class CallsignTests(unittest.TestCase):
+    def test_save_and_clear(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "callsign.txt"
+            view = Mock(draft="OK1ABC/P")
+            with patch.object(clock, "CALL_FILE", path):
+                self.assertEqual(clock.load_callsign(path), "")
+                clock.Clock.save_callsign(view)
+                self.assertEqual(clock.load_callsign(path), "OK1ABC/P")
+                view.draft = ""
+                clock.Clock.save_callsign(view)
+                self.assertEqual(clock.load_callsign(path), "")
+
+    def test_length_and_backspace(self):
+        view = Mock(draft="A" * clock.CALL_LIMIT)
+        clock.Clock.type_call(view, "B")
+        self.assertEqual(view.draft, "A" * clock.CALL_LIMIT)
+        clock.Clock.type_call(view, "back")
+        self.assertEqual(len(view.draft), clock.CALL_LIMIT - 1)

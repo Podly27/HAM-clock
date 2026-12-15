@@ -29,6 +29,10 @@ Po změně clock.py znovu spusťte `sh install.sh`. Pro vypnutí automatického 
 
 Horní čtvrtina displeje patří místnímu času a datu. Klepnutím na ni otevřete hlavní nabídku. V nabídce **Vzhled** vyberte klasické hodiny nebo jeden z radioamatérských skinů.
 
+### Moje značka
+
+V hlavní nabídce klepněte na **Moje značka**. Na dotykové klávesnici zadejte až 16 znaků (A–Z, číslice, lomítko, pomlčka a tečka) a klepněte na **Uložit**. Značka se zobrazí pod datem ve všech vzhledech. Pro odstranění zvolte **Vymazat** a **Uložit**. Volba **Zrušit** zachová původní značku. Značka se ukládá lokálně do `~/.config/ham-clock/callsign.txt`.
+
 ### Skiny
 
 Ve **Vzhled → Skiny** přepínejte šipkami mezi živými náhledy nebo klepněte na **Náhodný**. Volbu potvrdíte tlačítkem **Použít skin**. Každý skin zobrazuje místní čas a datum nahoře a UTC s vlastním datem dole.
