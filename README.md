@@ -10,7 +10,7 @@ Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spus
 sudo apt update
 sudo apt install -y python3-tk fonts-dejavu-core
 sh install.sh
-python3 clock.py
+python3 "$HOME/.local/share/ham-clock/clock.py"
 ```
 
 Poslední příkaz hodiny rovnou ukáže. **Esc** je ukončí, **F11** přepíná mezi oknem a celou obrazovkou.
@@ -22,3 +22,15 @@ Instalátor přidává řádek do [autostartu labwc](https://www.raspberrypi.com
 ## Úpravy
 
 Po změně clock.py znovu spusťte `sh install.sh`. Pro vypnutí automatického startu odstraňte řádek končící na `# HAM-clock` ze souboru `~/.config/labwc/autostart`.
+
+## Ovládání Raspberry Pi od verze 1.1.0
+
+Tlačítka **Restartovat** a **Vypnout** ovládají celý počítač. Po potvrzení aplikace zavolá `systemctl reboot` nebo `systemctl poweroff` s právy přihlášeného uživatele. Před potvrzením uložte práci v ostatních aplikacích.
+
+## Aktualizace
+
+Pokud máte původní verzi, spusťte v naklonovaném repozitáři `git pull --ff-only` a `sh install.sh`. Ukončete původní hodiny klávesou Esc a spusťte instalovanou kopii příkazem `python3 "$HOME/.local/share/ham-clock/clock.py"`.
+
+Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main na GitHubu (Podly27/HAM-clock). Při vyšším čísle VERSION vyzkouší spuštění nové kopie ve skrytém okně, nahradí soubor a znovu spustí pouze hodiny. Bez internetu pokračuje v zobrazování času. Aktualizace důvěřují správci větve main a spouštějí jeho kód s právy uživatele. Místní úpravy instalované kopie se přepíšou.
+
+Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
