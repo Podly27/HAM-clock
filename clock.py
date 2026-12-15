@@ -3,6 +3,7 @@
 from datetime import datetime
 import ast
 import colorsys
+import random
 import re
 import base64
 import json
@@ -21,7 +22,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 5, 1)
+VERSION = (1, 6, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -68,6 +69,24 @@ def readings(now):
 
 
 CONFIG = Path.home() / ".config/ham-clock/layout.json"
+SKIN_CONFIG = CONFIG.with_name("skin.txt")
+# Stable key: title, background, panel, main ink, accent, radio motif.
+SKINS = {
+    "aurora": ("SDR Aurora", "#07152a", "#14324b", "#57efce", "#eb94ff", "spectrum"),
+    "valve": ("Retro 20 m", "#221611", "#432a1a", "#ffcd79", "#ff7458", "tuner"),
+    "zulu": ("Zulu Station", "#0c1731", "#18294b", "#91d7ff", "#ffac73", "dial"),
+    "cw": ("CW Midnight", "#190f2c", "#341d49", "#f5a5d7", "#a9f5d6", "cw"),
+}
+
+
+def load_skin(path):
+    try:
+        key = path.read_text().strip()
+        return key if key in SKINS else None
+    except OSError:
+        return None
+
+
 COLORS = [
     ("Máta", "#65ecd0"),
     ("Modrá", "#79c6ff"),
@@ -249,6 +268,8 @@ class Clock:
         self.version = "v" + ".".join(map(str, VERSION))
         self.notice = ""
         self.count, self.slots = load_layout(CONFIG)
+        self.skin = load_skin(SKIN_CONFIG)
+        self.preview = self.skin or next(iter(SKINS))
         self.index = 0
         self.screen = "home"
         self.scale = 1
@@ -481,7 +502,141 @@ class Clock:
         self.slots[self.index][field] = value
         self.save()
 
+    def select_skin(self, key):
+        try:
+            SKIN_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SKIN_CONFIG.with_suffix(".tmp")
+            tmp.write_text(key or "classic")
+            tmp.replace(SKIN_CONFIG)
+        except OSError:
+            self.notice = "Vzhled se nepodařilo uložit"
+            self.hide_menu()
+            return False
+        self.skin = key
+        self.notice = ""
+        self.hide_menu()
+        return True
+
+    def browse(self, step):
+        keys = list(SKINS)
+        if step is None:
+            self.preview = random.choice(
+                [key for key in keys if key != self.preview] or keys
+            )
+        else:
+            self.preview = keys[(keys.index(self.preview) + step) % len(keys)]
+        self.show("skins")
+
+    def gallery(self, now):
+        self.hits = []
+        self.text(
+            400,
+            25,
+            f"{SKINS[self.preview][0]}   ·   {list(SKINS).index(self.preview)+1} / {len(SKINS)}",
+            22,
+        )
+        scale, left, top = self.scale, self.left, self.top
+        self.left, self.top = self.xy(120, 49)
+        self.scale *= 0.7
+        try:
+            self.render_skin(self.preview, now)
+        finally:
+            self.scale, self.left, self.top = scale, left, top
+        self.button(5, 144, 106, 140, "‹", lambda: self.browse(-1))
+        self.button(689, 144, 106, 140, "›", lambda: self.browse(1))
+        self.button(8, 397, 222, 77, "Zpět", lambda: self.show("appearance"))
+        self.button(230, 397, 220, 77, "Náhodný", lambda: self.browse(None))
+        self.button(
+            450,
+            397,
+            342,
+            77,
+            "Použít skin",
+            lambda: self.select_skin(self.preview),
+            "#146761",
+        )
+
+    def render_skin(self, key, now):
+        title, bg, face, ink, accent, design = SKINS[key]
+        utc = localize(now, "UTC")
+        self.box(0, 0, 800, 480, bg)
+        self.box(0, 0, 800, 118, face)
+        self.text(184, 58, now.strftime("%H:%M:%S"), 64, ink, 340, True)
+        self.text(540, 44, readings(now)[1], 24, WHITE, 330)
+        self.text(
+            540,
+            80,
+            self.light.error or self.notice or "MÍSTNÍ ČAS   /   " + title.upper(),
+            15,
+            ink,
+            330,
+        )
+        for y in (45, 59, 73):
+            self.box(736, y, 38, 4, ink)
+        self.box(0, 118, 800, 2, ink)
+        if design == "dial":
+            self.dial(187, 300, 143, utc, accent)
+            for i, label in enumerate(("12", "3", "6", "9")):
+                angle = i * math.pi / 2
+                self.text(
+                    187 + 106 * math.sin(angle),
+                    300 - 106 * math.cos(angle),
+                    label,
+                    20,
+                    WHITE,
+                )
+            self.text(560, 190, "UTC   /   ZULU", 24, accent)
+            self.text(560, 277, utc.strftime("%H:%M:%S"), 78, ink, 435, True)
+            self.text(560, 351, readings(utc)[1], 22, WHITE, 430)
+            self.morse(560, 414, accent)
+            return
+        self.text(400, 158, "UTC   /   " + readings(utc)[1], 23, accent)
+        self.text(400, 248, utc.strftime("%H:%M:%S"), 132, ink, 744, True)
+        if design == "spectrum":
+            for y in range(348, 451, 25):
+                self.box(30, y, 740, 1, face)
+            for i in range(148):
+                height = 7 + random.Random(i).randrange(12)
+                for center, amplitude in ((23, 42), (57, 78), (91, 53), (123, 66)):
+                    height += amplitude * math.exp(-(((i - center) / 3.2) ** 2))
+                self.box(
+                    30 + i * 5, 450 - height, 4, height, ink if height < 42 else accent
+                )
+        elif design == "tuner":
+            self.box(28, 337, 744, 116, face)
+            for i in range(71):
+                x = 50 + i * 10
+                self.box(
+                    x, 350, 2, 38 if i % 10 == 0 else 24 if i % 5 == 0 else 13, ink
+                )
+                if i % 10 == 0:
+                    self.text(x, 416, f"{14+i*.005:.2f}", 17, ink)
+            self.box(399, 329, 3, 121, accent)
+            self.text(400, 466, "20 m   /   MHz", 13, ink)
+        elif design == "cw":
+            self.morse(400, 368, accent)
+            self.text(400, 430, "C Q     ·     C Q     ·     D E     H A M", 22, ink)
+        else:
+            raise ValueError(design)
+
+    def morse(self, cx, y, color):
+        # CQ CQ
+        bits = "0000000".join(
+            [
+                "000".join(
+                    "0".join("111" if c == "-" else "1" for c in letter)
+                    for letter in ("-.-.", "--.-")
+                )
+            ]
+            * 2
+        )
+        for i, bit in enumerate(bits):
+            if bit == "1":
+                self.box(cx + (i - len(bits) / 2) * 5, y - 7, 5.2, 14, color)
+
     def layout(self, count):
+        if self.skin and not self.select_skin(None):
+            return
         self.count = count
         self.save()
 
@@ -493,7 +648,7 @@ class Clock:
         now = datetime.now().astimezone()
         if not self.dragging and sys.argv[1:] != ["--check"]:
             self.light.apply(now.hour)
-        if self.screen == "home":
+        if self.screen in ("home", "skins"):
             self.draw()
         else:
             self.panel.delete("header")
@@ -533,6 +688,12 @@ class Clock:
             )
         ]
         now = datetime.now().astimezone()
+        if self.screen == "skins":
+            self.gallery(now)
+            return
+        if self.screen == "home" and self.skin:
+            self.render_skin(self.skin, now)
+            return
         self.header(now)
         if self.screen == "home":
             for i, bounds in enumerate(rectangles(self.count)):
@@ -558,7 +719,7 @@ class Clock:
             self.brightness_view()
         elif self.screen == "menu":
             actions = [
-                ("Rozložení", "layout"),
+                ("Vzhled", "appearance"),
                 ("Jas displeje", "brightness"),
                 ("Aktualizovat", "update"),
                 ("Restartovat", "reboot"),
@@ -581,6 +742,28 @@ class Clock:
                     "#87394a" if action == "poweroff" else "#1b4058",
                     subtitle=self.version if action == "update" else None,
                 )
+        elif self.screen == "appearance":
+            self.button(
+                8,
+                135,
+                392,
+                219,
+                "Klasické",
+                lambda: self.show("layout"),
+                "#146761" if not self.skin else TILE,
+                subtitle="2 až 8 vlastních oken",
+            )
+            self.button(
+                400,
+                135,
+                392,
+                219,
+                "Skiny",
+                lambda: self.show("skins"),
+                "#146761" if self.skin else TILE,
+                subtitle="Místní čas a UTC",
+            )
+            self.button(8, 365, 784, 104, "Zpět", lambda: self.show("menu"))
         elif self.screen == "layout":
             self.text(400, 157, "Počet oken pod místním časem", 24)
             for i in range(8):
@@ -594,7 +777,7 @@ class Clock:
                     (
                         (lambda v=n: self.layout(v))
                         if n <= 8
-                        else lambda: self.show("menu")
+                        else lambda: self.show("appearance")
                     ),
                     "#146761" if self.count == n else "#1b4058",
                 )

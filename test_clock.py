@@ -144,3 +144,28 @@ class PaletteTests(unittest.TestCase):
             count, loaded = clock.load_layout(path)
             self.assertEqual(count, 3)
             self.assertEqual(loaded[:3], slots)
+
+
+class SkinTests(unittest.TestCase):
+    def test_skin_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "skin.txt"
+            view = Mock()
+            self.assertIsNone(clock.load_skin(path))
+            with patch.object(clock, "SKIN_CONFIG", path):
+                for key in clock.SKINS:
+                    self.assertTrue(clock.Clock.select_skin(view, key))
+                    self.assertEqual(clock.load_skin(path), key)
+                for key in (None, "unknown"):
+                    clock.Clock.select_skin(view, key)
+                    self.assertIsNone(clock.load_skin(path))
+
+    def test_preview_navigation(self):
+        keys = list(clock.SKINS)
+        view = Mock(preview=keys[0])
+        clock.Clock.browse(view, -1)
+        self.assertEqual(view.preview, keys[-1])
+        clock.Clock.browse(view, 1)
+        self.assertEqual(view.preview, keys[0])
+        clock.Clock.browse(view, None)
+        self.assertNotEqual(view.preview, keys[0])

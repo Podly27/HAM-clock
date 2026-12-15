@@ -27,7 +27,22 @@ Po změně clock.py znovu spusťte `sh install.sh`. Pro vypnutí automatického 
 
 ## Dotykové ovládání od verze 1.3.0
 
-Horní čtvrtina displeje patří místnímu času a datu. Klepnutím na ni otevřete hlavní nabídku. Volba **Rozložení** umožňuje zobrazit 2 až 8 oken. Na začátku je vlevo New York a vpravo UTC.
+Horní čtvrtina displeje patří místnímu času a datu. Klepnutím na ni otevřete hlavní nabídku. V nabídce **Vzhled** vyberte klasické hodiny nebo jeden z radioamatérských skinů.
+
+### Skiny
+
+Ve **Vzhled → Skiny** přepínejte šipkami mezi živými náhledy nebo klepněte na **Náhodný**. Volbu potvrdíte tlačítkem **Použít skin**. Každý skin zobrazuje místní čas a datum nahoře a UTC s vlastním datem dole.
+
+- **SDR Aurora** má tyrkysové a fialové spektrum.
+- **Retro 20 m** připomíná jantarově podsvícenou stupnici přijímače.
+- **Zulu Station** kombinuje analogový ciferník a digitální čas UTC.
+- **CW Midnight** zobrazuje výzvu CQ v Morseově abecedě.
+
+Spektrum a stupnice jsou dekorativní. Aktivní skin se ukládá do `~/.config/ham-clock/skin.txt`. Pro přidání další barevné varianty stačí do `SKINS` v `clock.py` přidat jedinečný klíč, název, čtyři barvy a název motivu. Nové motivy se kreslí v `render_skin`. Galerie používá stejnou funkci jako hlavní obrazovka.
+
+### Klasické hodiny
+
+Volba **Vzhled → Klasické** umožňuje zobrazit 2 až 8 oken. Pro návrat ze skinu klepněte na zvýrazněný počet oken. Původní pásma, barvy a typy ciferníků se zachovají. Na začátku je vlevo New York a vpravo UTC.
 
 Klepnutím na libovolné spodní okno otevřete mapu a nastavení daného okna.
 
