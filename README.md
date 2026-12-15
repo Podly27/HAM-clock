@@ -8,7 +8,7 @@ Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spus
 
 ```sh
 sudo apt update
-sudo apt install -y python3-tk fonts-dejavu-core
+sudo apt install -y python3-tk fonts-dejavu-core tzdata
 sh install.sh
 python3 "$HOME/.local/share/ham-clock/clock.py"
 ```
@@ -23,9 +23,19 @@ Instalátor přidává řádek do [autostartu labwc](https://www.raspberrypi.com
 
 Po změně clock.py znovu spusťte `sh install.sh`. Pro vypnutí automatického startu odstraňte řádek končící na `# HAM-clock` ze souboru `~/.config/labwc/autostart`.
 
-## Dotykové ovládání od verze 1.2.0
+## Dotykové ovládání od verze 1.3.0
 
-Klepnutím kamkoli na hodiny otevřete nabídku. Tlačítko **Zpět k hodinám** nebo klepnutí mimo nabídku ji skryje.
+Horní čtvrtina displeje patří místnímu času a datu. Klepnutím na ni otevřete hlavní nabídku. Volba **Rozložení** umožňuje zobrazit 2 až 8 oken. Na začátku je vlevo New York a vpravo UTC.
+
+Klepnutím na libovolné spodní okno otevřete mapu a nastavení daného okna.
+
+- **Místní** a **UTC** nastaví čas přímo.
+- Na mapě klepněte na oblast a vyberte město. První zvýrazněná volba odpovídá pásmu v místě dotyku, pokud je dostupné. Následují blízká města. Mapa je orientační, zejména u hranic a ostrovů. Přesné posuny včetně letního času počítá systémová databáze IANA.
+- **Vzhled a barvy** nabízí digitální nebo analogové hodiny a šest barev. Každá volba se uloží a vrátí vás k hodinám. Pro další změnu znovu klepněte na okno.
+
+Soubor `~/.config/ham-clock/layout.json` uchovává počet oken a nastavení všech osmi pozic, včetně momentálně skrytých. Nastavení přetrvá restart i aktualizaci.
+
+### Další volby hlavní nabídky
 
 - **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí pod datem.
 - **Zavřít hodiny** po potvrzení ukončí aplikaci a ponechá Raspberry Pi zapnuté. Při dalším přihlášení se hodiny opět spustí.
@@ -42,3 +52,7 @@ Pokud máte původní verzi, spusťte v naklonovaném repozitáři `git pull --f
 Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main na GitHubu (Podly27/HAM-clock). Při vyšším čísle VERSION vyzkouší spuštění nové kopie ve skrytém okně, nahradí soubor a znovu spustí pouze hodiny. Bez internetu pokračuje v zobrazování času. Aktualizace důvěřují správci větve main a spouštějí jeho kód s právy uživatele. Místní úpravy instalované kopie se přepíšou.
 
 Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
+
+## Mapová data
+
+Podklad tvoří [Natural Earth 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/) (public domain). Hranice pásem pocházejí z [Timezone Boundary Builder](https://github.com/evansiroky/timezone-boundary-builder) přes timezonefinder 9.2.0, © [přispěvatelé OpenStreetMap](https://www.openstreetmap.org/copyright). Odvozená mřížka je dostupná pod [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) v proměnné GRID v clock.py (Base64, zlib, JSON s názvy pásem a indexy po řádcích, 760 × 300, 180° z. d. až 180° v. d., 85° s. š. až 65° j. š.). Mapu i výběr pásem lze používat offline.
