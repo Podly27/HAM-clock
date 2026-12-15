@@ -21,7 +21,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 5, 0)
+VERSION = (1, 5, 1)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -292,9 +292,15 @@ class Clock:
             pixels -= 1
         self.panel.create_text(*self.xy(x, y), text=value, font=font, fill=color)
 
-    def button(self, x, y, w, h, title, action, color="#1b4058", ink=WHITE):
+    def button(
+        self, x, y, w, h, title, action, color="#1b4058", ink=WHITE, subtitle=None
+    ):
         self.box(x + 3, y + 3, w - 6, h - 6, color, action)
-        self.text(x + w / 2, y + h / 2, title, 21, ink, w - 20)
+        if subtitle:
+            self.text(x + w / 2, y + h / 2 - 9, title, 22, ink, w - 20)
+            self.text(x + w / 2, y + h / 2 + 15, subtitle, 11, "#c2dae8", w - 20)
+        else:
+            self.text(x + w / 2, y + h / 2, title, 21, ink, w - 20)
 
     def brightness_view(self):
         light = self.light
@@ -503,9 +509,7 @@ class Clock:
         self.text(
             542,
             81,
-            self.light.error
-            or self.notice
-            or "MÍSTNÍ ČAS   ·   HAM-clock   " + self.version,
+            self.light.error or self.notice or "MÍSTNÍ ČAS   ·   HAM-clock",
             15,
             "#a3bdcf",
             330,
@@ -575,6 +579,7 @@ class Clock:
                         else lambda a=action: self.show(a)
                     ),
                     "#87394a" if action == "poweroff" else "#1b4058",
+                    subtitle=self.version if action == "update" else None,
                 )
         elif self.screen == "layout":
             self.text(400, 157, "Počet oken pod místním časem", 24)
@@ -836,7 +841,7 @@ class Clock:
                 candidate = False
         self.checking = False
         result = "Aktualizace nedostupná" if candidate is False else "Verze je aktuální"
-        self.notice = f"{self.version} · {result}"
+        self.notice = result
         self.timer = self.root.after(3600000, self.check_updates)
 
     def toggle(self, event):
