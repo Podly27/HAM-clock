@@ -4,6 +4,33 @@ Hodiny zobrazují místní čas a české datum. Časové pásmo a synchronizaci
 
 ![HAM-clock na Raspberry Pi s analogovými hodinami pro New York, UTC a Londýn](docs/analog.png)
 
+## Galerie skinů
+
+Klepnutím na náhled otevřete obrázek v rozlišení 800 × 480. Časy a spoty v galerii jsou ukázkové. Skiny najdete v nabídce **Vzhled → Skiny**.
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/skins/aurora.png"><img src="docs/skins/aurora.png" width="300" alt="SDR Aurora"></a><br><b>SDR Aurora</b></td>
+    <td align="center"><a href="docs/skins/valve.png"><img src="docs/skins/valve.png" width="300" alt="Retro 20 m"></a><br><b>Retro 20 m</b></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/zulu.png"><img src="docs/skins/zulu.png" width="300" alt="Zulu Station"></a><br><b>Zulu Station</b></td>
+    <td align="center"><a href="docs/skins/cw.png"><img src="docs/skins/cw.png" width="300" alt="CW Midnight"></a><br><b>CW Midnight</b></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/outdoor.png"><img src="docs/skins/outdoor.png" width="300" alt="Outdoor"></a><br><b>Outdoor</b></td>
+    <td align="center"><a href="docs/skins/sota.png"><img src="docs/skins/sota.png" width="300" alt="SOTA · Vrcholy"></a><br><b>SOTA · Vrcholy</b></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/tota.png"><img src="docs/skins/tota.png" width="300" alt="TOTA · Rozhledny"></a><br><b>TOTA · Rozhledny</b></td>
+    <td align="center"><a href="docs/skins/bota.png"><img src="docs/skins/bota.png" width="300" alt="BOTA · Bunkry"></a><br><b>BOTA · Bunkry</b></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/skins/gma.png"><img src="docs/skins/gma.png" width="300" alt="GMA · Hory"></a><br><b>GMA · Hory</b></td>
+    <td align="center"><a href="docs/skins/pota.png"><img src="docs/skins/pota.png" width="300" alt="POTA · Parky"></a><br><b>POTA · Parky</b></td>
+  </tr>
+</table>
+
 ## Instalace na Raspberry Pi OS Desktop s labwc
 
 Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spusťte jako uživatel, pod kterým poběží hodiny.
