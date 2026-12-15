@@ -120,3 +120,27 @@ class BrightnessTests(unittest.TestCase):
             light = clock.Backlight(Path(folder))
             light.apply(10)
             self.assertFalse(light.available)
+
+
+class PaletteTests(unittest.TestCase):
+    def test_colors(self):
+        for i, (_, color) in enumerate(clock.COLORS):
+            self.assertEqual(clock.resolve_color(i), color)
+        for value in (True, -1, 6, "#xyz123", "white", None):
+            self.assertIsNone(clock.resolve_color(value))
+        self.assertEqual(clock.hsv_hex(1 / 3, 1, 0.5), "#008000")
+        self.assertEqual(clock.hsv_hex(0.7, 0, 1), "#FFFFFF")
+        self.assertEqual(clock.hsv_hex(0.1, 0.8, 0), "#000000")
+
+    def test_mixed_layout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "layout.json"
+            slots = [
+                ["America/New_York", True, 0],
+                ["UTC", True, "#008000"],
+                ["Europe/London", True, 3],
+            ]
+            path.write_text(clock.json.dumps(dict(count=3, slots=slots)))
+            count, loaded = clock.load_layout(path)
+            self.assertEqual(count, 3)
+            self.assertEqual(loaded[:3], slots)

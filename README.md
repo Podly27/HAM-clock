@@ -33,7 +33,7 @@ Klepnutím na libovolné spodní okno otevřete mapu a nastavení daného okna.
 
 - **Místní** a **UTC** nastaví čas přímo.
 - Na mapě klepněte na oblast a vyberte město. První zvýrazněná volba odpovídá pásmu v místě dotyku, pokud je dostupné. Následují blízká města. Mapa je orientační, zejména u hranic a ostrovů. Přesné posuny včetně letního času počítá systémová databáze IANA.
-- **Vzhled a barvy** nabízí digitální nebo analogové hodiny a šest barev. Každá volba se uloží a vrátí vás k hodinám. Pro další změnu znovu klepněte na okno.
+- **Vzhled a barvy** nabízí digitální nebo analogové hodiny a šest rychlých barevných voleb. Pro vlastní odstín klepněte na **Celá paleta**. V barevném poli vyberte vodorovně odstín a svisle sytost. Spodním posuvníkem upravte světlost barvy. Náhled vpravo ukazuje vybraný ciferník a kód barvy. Klepněte na **Použít barvu**, nebo na **Zrušit** pro návrat bez změny. Každá volba se uloží a vrátí vás k hodinám. Pro další změnu znovu klepněte na okno.
 
 Soubor `~/.config/ham-clock/layout.json` uchovává počet oken a nastavení všech osmi pozic, včetně momentálně skrytých. Nastavení přetrvá restart i aktualizaci.
 

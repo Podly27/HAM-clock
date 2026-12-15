@@ -2,6 +2,8 @@
 
 from datetime import datetime
 import ast
+import colorsys
+import re
 import base64
 import json
 import math
@@ -19,7 +21,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 4, 0)
+VERSION = (1, 5, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -87,6 +89,20 @@ DEFAULTS = [
 BG, TILE, ACCENT, WHITE = "#07121c", "#102537", "#65ecd0", "#f0f7ff"
 
 
+def resolve_color(value):
+    if type(value) is int and 0 <= value < len(COLORS):
+        return COLORS[value][1]
+    if isinstance(value, str) and re.fullmatch(r"#[a-fA-F0-9]{6}", value):
+        return value
+    return None
+
+
+def hsv_hex(h, s, v):
+    return (
+        "#" + bytes(round(c * 255) for c in colorsys.hsv_to_rgb(h, s, v)).hex().upper()
+    )
+
+
 def load_layout(path):
     slots = [[name, False, i % len(COLORS)] for i, name in enumerate(DEFAULTS)]
     try:
@@ -97,7 +113,7 @@ def load_layout(path):
         for i, (name, analog, color) in enumerate(data["slots"][:8]):
             if name != "local":
                 ZoneInfo(name)
-            if type(analog) is bool and type(color) is int and 0 <= color < len(COLORS):
+            if type(analog) is bool and resolve_color(color) is not None:
                 slots[i] = [name, analog, color]
         return count, slots
     except (OSError, KeyError, TypeError, ValueError):
@@ -330,7 +346,57 @@ class Clock:
         self.light.boost = not self.light.boost
         self.set_mode(self.light.mode)
 
+    def palette_view(self):
+        # The spectrum is static. Cache it so dragging only redraws the controls.
+        width, height = max(2, round(510 * self.scale)), max(2, round(162 * self.scale))
+        if getattr(self, "spectrum_size", None) != (width, height):
+            hues = [colorsys.hsv_to_rgb(x / (width - 1), 1, 1) for x in range(width)]
+            row = self.hue_bytes(hues)
+            pixels = bytearray()
+            for y in range(height):
+                t = y / (height - 1)
+                ramp = [round(255 * (t + (1 - t) * n / 255)) for n in range(256)]
+                pixels.extend(row.translate(bytes(ramp)))
+            self.spectrum = tk.PhotoImage(
+                data=f"P6\n{width} {height}\n255\n".encode() + pixels, format="PPM"
+            )
+            self.spectrum_size = (width, height)
+        self.panel.create_image(*self.xy(24, 136), anchor="nw", image=self.spectrum)
+        h, s, v = self.hsv
+        color = hsv_hex(h, s, v)
+        for i in range(102):
+            self.box(24 + i * 5, 326, 5.5, 42, hsv_hex(h, s, i / 101))
+        for x, y in ((24 + h * 510, 136 + (1 - s) * 162), (24 + v * 510, 347)):
+            for r, ink in ((12, "black"), (10, "white")):
+                self.panel.create_oval(
+                    *self.xy(x - r, y - r), *self.xy(x + r, y + r), outline=ink, width=2
+                )
+        self.box(558, 136, 224, 232, TILE)
+        name, analog, _ = self.slots[self.index]
+        self.text(670, 160, city(name), 20, color, 212)
+        now = localize(datetime.now().astimezone(), name)
+        if analog:
+            self.dial(670, 248, 62, now, color)
+        else:
+            self.text(670, 248, now.strftime("%H:%M:%S"), 40, color, 210, True)
+        self.box(583, 330, 38, 24, color)
+        self.text(690, 342, color, 21, WHITE, 140, True)
+        self.button(10, 390, 310, 82, "Zrušit", lambda: self.show("style"))
+        self.button(
+            320, 390, 470, 82, "Použít barvu", lambda: self.choose(2, color), "#146761"
+        )
+
+    @staticmethod
+    def hue_bytes(hues):
+        return bytes(round(c * 255) for rgb in hues for c in rgb)
+
     def press(self, event):
+        if self.screen == "palette":
+            x, y = (event.x - self.left) / self.scale, (event.y - self.top) / self.scale
+            if 8 <= x <= 550 and 121 <= y <= 382:
+                self.dragging = "spectrum" if y < 312 else "value"
+                self.slide(event)
+            return
         if self.screen != "brightness" or not self.light.available:
             return
         y = (event.y - self.top) / self.scale
@@ -343,6 +409,17 @@ class Clock:
         if not self.dragging:
             return
         x = (event.x - self.left) / self.scale
+        if self.screen == "palette":
+            position = max(0, min(1, (x - 24) / 510))
+            if self.dragging == "spectrum":
+                self.hsv[0] = position
+                self.hsv[1] = max(
+                    0, min(1, 1 - ((event.y - self.top) / self.scale - 136) / 162)
+                )
+            else:
+                self.hsv[2] = position
+            self.draw()
+            return
         value = max(5, min(100, round(5 + (x - 145) * 95 / 505)))
         setattr(self.light, self.dragging, value)
         self.light.apply(datetime.now().hour, value)
@@ -352,6 +429,8 @@ class Clock:
         if self.dragging:
             self.slide(event)
             self.dragging = None
+            if self.screen == "palette":
+                return
             self.light.save()
             self.light.apply(datetime.now().hour)
             self.draw()
@@ -368,6 +447,9 @@ class Clock:
             self.map_select(event)
 
     def show(self, screen):
+        if screen == "palette":
+            rgb = bytes.fromhex(resolve_color(self.slots[self.index][2])[1:])
+            self.hsv = list(colorsys.rgb_to_hsv(*(c / 255 for c in rgb)))
         if screen == "brightness":
             self.light.boost_until = 0
             self.light.apply(datetime.now().hour)
@@ -534,7 +616,18 @@ class Clock:
                     ink if i == color else TILE,
                     BG if i == color else ink,
                 )
-            self.button(8, 392, 784, 80, "Zpět na mapu", lambda: self.show("map"))
+            self.button(8, 392, 330, 80, "Zpět na mapu", lambda: self.show("map"))
+            self.button(
+                338,
+                392,
+                454,
+                80,
+                "Celá paleta",
+                lambda: self.show("palette"),
+                "#146761",
+            )
+        elif self.screen == "palette":
+            self.palette_view()
         else:
             verb = {
                 "reboot": "Restartovat",
@@ -555,7 +648,7 @@ class Clock:
     def tile(self, i, now, x, y, w, h):
         name, analog, color = self.slots[i]
         value = localize(now, name)
-        ink = COLORS[color][1]
+        ink = resolve_color(color)
         cx = x + w / 2
         self.box(x + 3, y + 3, w - 6, h - 6, TILE, lambda: self.open_slot(i))
         self.text(cx, y + h * 0.12, city(name), min(30, h * 0.103), ink, w - 16)
