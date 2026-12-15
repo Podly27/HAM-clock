@@ -8,17 +8,29 @@ import clock
 
 class ClockTests(unittest.TestCase):
     @patch("clock.subprocess.run")
-    @patch("clock.messagebox.askyesno")
-    def test_power(self, confirm, run):
+    def test_confirm(self, run):
         view = Mock()
+        clock.Clock.confirm(view, "close")
+        view.root.destroy.assert_called_once()
+        run.assert_not_called()
         for action in ("reboot", "poweroff"):
             run.reset_mock()
-            confirm.return_value = False
-            clock.Clock.power(view, action)
-            run.assert_not_called()
-            confirm.return_value = True
-            clock.Clock.power(view, action)
+            clock.Clock.confirm(view, action)
             run.assert_called_once_with(["systemctl", action], check=True, timeout=30)
+
+    @patch("clock.Thread")
+    def test_manual_update(self, thread):
+        view = Mock(installed=True, checking=False, timer="scheduled")
+        view.check_updates.side_effect = lambda: clock.Clock.check_updates(view)
+        clock.Clock.manual_update(view)
+        clock.Clock.manual_update(view)
+        view.root.after_cancel.assert_called_once_with("scheduled")
+        thread.return_value.start.assert_called_once()
+        view.dialog = False
+        view.results.get_nowait.return_value = None
+        clock.Clock.poll_update(view)
+        self.assertFalse(view.checking)
+        view.root.after.assert_called_with(3600000, view.check_updates)
 
     @patch("clock.subprocess.run")
     @patch("clock.urlopen")

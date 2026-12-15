@@ -23,7 +23,15 @@ Instalátor přidává řádek do [autostartu labwc](https://www.raspberrypi.com
 
 Po změně clock.py znovu spusťte `sh install.sh`. Pro vypnutí automatického startu odstraňte řádek končící na `# HAM-clock` ze souboru `~/.config/labwc/autostart`.
 
-## Ovládání Raspberry Pi od verze 1.1.0
+## Dotykové ovládání od verze 1.2.0
+
+Klepnutím kamkoli na hodiny otevřete nabídku. Tlačítko **Zpět k hodinám** nebo klepnutí mimo nabídku ji skryje.
+
+- **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí pod datem.
+- **Zavřít hodiny** po potvrzení ukončí aplikaci a ponechá Raspberry Pi zapnuté. Při dalším přihlášení se hodiny opět spustí.
+- **Restartovat** a **Vypnout** vyžadují potvrzení. Volbou **Zrušit** se vrátíte k hodinám.
+
+## Napájení Raspberry Pi
 
 Tlačítka **Restartovat** a **Vypnout** ovládají celý počítač. Po potvrzení aplikace zavolá `systemctl reboot` nebo `systemctl poweroff` s právy přihlášeného uživatele. Před potvrzením uložte práci v ostatních aplikacích.
 
