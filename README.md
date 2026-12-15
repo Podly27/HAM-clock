@@ -75,7 +75,11 @@ V hlavní nabídce klepněte na **Moje značka**. Na dotykové klávesnici zadej
 
 ### Skiny
 
-Ve **Vzhled → Skiny** přepínejte šipkami mezi živými náhledy nebo klepněte na **Náhodný**. Volbu potvrdíte tlačítkem **Použít skin**. Každý skin zobrazuje místní čas a datum nahoře a UTC s vlastním datem dole.
+Ve **Vzhled → Skiny** přepínejte šipkami mezi živými náhledy. Pro pevnou volbu klepněte na **Použít skin**.
+
+Tlačítko **Náhodný** ihned vybere skin a každou minutu ho vymění za jiný. ISS a Počasí se zapojí až po nastavení lokátoru nebo místa. Během práce v nabídce se skiny nemění. Po návratu na hlavní obrazovku začne nová minuta. Režim se zachová po restartu. Tlačítko **Zastavit** ponechá aktuální skin. Střídání ukončíte i volbou konkrétního skinu nebo klasického rozložení.
+
+Každý skin zobrazuje místní čas a datum nahoře a UTC s vlastním datem dole.
 
 - **SDR Aurora** má tyrkysové a fialové spektrum.
 - **Retro 20 m** připomíná jantarově podsvícenou stupnici přijímače.

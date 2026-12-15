@@ -167,8 +167,33 @@ class SkinTests(unittest.TestCase):
         self.assertEqual(view.preview, keys[-1])
         clock.Clock.browse(view, 1)
         self.assertEqual(view.preview, keys[0])
-        clock.Clock.browse(view, None)
-        self.assertNotEqual(view.preview, keys[0])
+
+    @patch("clock.monotonic", return_value=60)
+    def test_rotation(self, now):
+        view = Mock(rotating=True, screen="home", skin="zulu", page_start=1)
+        view.random_skin.return_value = "solar"
+        clock.Clock.rotate_if_due(view)
+        self.assertEqual(view.skin, "zulu")
+        now.return_value = 61
+        view.screen = "menu"
+        clock.Clock.rotate_if_due(view)
+        view.random_skin.assert_not_called()
+        view.screen = "home"
+        clock.Clock.rotate_if_due(view)
+        clock.Clock.rotate_if_due(view)
+        view.random_skin.assert_called_once_with("zulu")
+        self.assertEqual(view.skin, "solar")
+
+    @patch("clock.random.choice")
+    def test_rotation_requires_configuration(self, choice):
+        view = Mock(locator="", weather=Mock(place=None))
+        clock.Clock.random_skin(view, "cw")
+        options = choice.call_args.args[0]
+        self.assertFalse({"cw", "iss", "weather"} & set(options))
+        view.locator = "JO70"
+        view.weather.place = {"name": "Praha"}
+        clock.Clock.random_skin(view, "cw")
+        self.assertEqual(set(choice.call_args.args[0]), set(clock.SKINS) - {"cw"})
 
 
 class CallsignTests(unittest.TestCase):

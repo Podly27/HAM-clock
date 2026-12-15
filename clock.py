@@ -31,7 +31,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 10, 0)
+VERSION = (1, 10, 1)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -972,7 +972,7 @@ class Weather:
 def load_skin(path):
     try:
         key = path.read_text().strip()
-        return key if key in SKINS else None
+        return key if key in SKINS or key == "random" else None
     except OSError:
         return None
 
@@ -1168,7 +1168,9 @@ class Clock:
         self.cluster = Cluster()
         self.filters = load_filter(FILTER_FILE)
         self.flags = {}
-        self.skin = load_skin(SKIN_CONFIG)
+        saved = load_skin(SKIN_CONFIG)
+        self.rotating = saved == "random"
+        self.skin = self.random_skin(None) if self.rotating else saved
         self.preview = self.skin or next(iter(SKINS))
         self.index = 0
         self.screen = "home"
@@ -1480,19 +1482,37 @@ class Clock:
             self.notice = "Vzhled se nepodařilo uložit"
             self.hide_menu()
             return False
-        self.skin = key
+        self.rotating = key == "random"
+        self.skin = self.random_skin(self.skin) if self.rotating else key
+        if self.skin:
+            self.preview = self.skin
         self.notice = ""
         self.hide_menu()
         return True
 
+    def random_skin(self, current):
+        choices = [
+            key
+            for key in SKINS
+            if key != current
+            and (key != "weather" or self.weather.place)
+            and (key != "iss" or self.locator)
+        ]
+        return random.choice(choices) if choices else current
+
+    def rotate_if_due(self):
+        if (
+            self.rotating
+            and self.screen == "home"
+            and monotonic() - self.page_start >= 60
+        ):
+            self.skin = self.random_skin(self.skin)
+            self.preview = self.skin
+            self.page_start = monotonic()
+
     def browse(self, step):
         keys = list(SKINS)
-        if step is None:
-            self.preview = random.choice(
-                [key for key in keys if key != self.preview] or keys
-            )
-        else:
-            self.preview = keys[(keys.index(self.preview) + step) % len(keys)]
+        self.preview = keys[(keys.index(self.preview) + step) % len(keys)]
         self.show("skins")
 
     def gallery(self, now):
@@ -1513,7 +1533,16 @@ class Clock:
         self.button(5, 144, 106, 140, "‹", lambda: self.browse(-1))
         self.button(689, 144, 106, 140, "›", lambda: self.browse(1))
         self.button(8, 397, 222, 77, "Zpět", lambda: self.show("appearance"))
-        self.button(230, 397, 220, 77, "Náhodný", lambda: self.browse(None))
+        self.button(
+            230,
+            397,
+            220,
+            77,
+            "Zastavit" if self.rotating else "Náhodný",
+            lambda: self.select_skin(self.skin if self.rotating else "random"),
+            "#87394a" if self.rotating else "#1b4058",
+            subtitle="Střídání po 1 minutě",
+        )
         self.button(
             450,
             397,
@@ -2439,6 +2468,7 @@ class Clock:
         self.show("map")
 
     def tick(self):
+        self.rotate_if_due()
         now = datetime.now().astimezone()
         if not self.dragging and sys.argv[1:] != ["--check"]:
             self.light.apply(now.hour)
