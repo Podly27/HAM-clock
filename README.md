@@ -68,7 +68,7 @@ Při první instalaci se aktuální jas nemění. Volby se ukládají do `~/.con
 
 ### Další volby hlavní nabídky
 
-- **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí pod datem.
+- **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí u tlačítka Aktualizovat.
 - **Zavřít hodiny** po potvrzení ukončí aplikaci a ponechá Raspberry Pi zapnuté. Při dalším přihlášení se hodiny opět spustí.
 - **Restartovat** a **Vypnout** vyžadují potvrzení. Volbou **Zrušit** se vrátíte k hodinám.
 
@@ -83,6 +83,38 @@ Pokud máte původní verzi, spusťte v naklonovaném repozitáři `git pull --f
 Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main na GitHubu (Podly27/HAM-clock). Při vyšším čísle VERSION vyzkouší spuštění nové kopie ve skrytém okně, nahradí soubor a znovu spustí pouze hodiny. Bez internetu pokračuje v zobrazování času. Aktualizace důvěřují správci větve main a spouštějí jeho kód s právy uživatele. Místní úpravy instalované kopie se přepíšou.
 
 Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
+
+## Outdoor cluster
+
+V klasickém rozložení klepněte na spodní okno a pod mapou zvolte **Cluster**. Pro návrat k hodinám klepněte na cluster a vyberte UTC, místní čas nebo město na mapě.
+
+Ve **Vzhled → Skiny** je společný **Outdoor** s ilustrací tábořiště a pět samostatných skinů pro SOTA (vrchol), TOTA (rozhledna), BOTA (bunkr), GMA (horská anténa) a POTA (park). Zůstává místní čas, UTC, datum a případná vlastní značka.
+
+### Filtr aktivit
+
+Klepněte na spodní část outdoorového skinu nebo zvolte **Vzhled → Filtr aktivit**. V každé záložce lze vybrat více položek. Tlačítka **Vše** a **Žádné** mění právě otevřenou záložku. Před uložením vyberte alespoň jednu položku v každé záložce.
+
+- **Aktivity** platí pro společný Outdoor a všechna klasická okna s clusterem. Samostatný skin vždy používá svou aktivitu.
+- **BAND** vybírá pásma od 160 m po 23 cm včetně možnosti Jiné. Jde o orientační skupiny pro zobrazení spotů.
+- **MODE** nabízí SSB (včetně USB/LSB), CW, DATA (například FT8, FT4, RTTY, PSK), FM, AM, DV a Jiné.
+
+Výběr se kombinuje napříč záložkami a ukládá do `~/.config/ham-clock/activities.json`. Například zvolte SOTA a POTA, 20 m a 40 m, SSB a CW. Ve výpisu zůstává původní označení módu.
+
+### Výpis a zdroje
+
+Zobrazuje se nejnovější dostupný spot stanice v každé aktivitě za poslední dvě hodiny. Novější QRT skryje starší spot. Frekvence jsou v MHz, čas v UTC. U delších seznamů se stránky mění po 10 sekundách. Širší výpis ve skinu přidává referenci, pokud je dostupná. Vlajka je odhad z reference nebo prefixu značky. U neznámé země je otazník. Nejde o ověření, že stanice ještě vysílá.
+
+Hodiny čtou veřejné zdroje pouze při zobrazení clusteru nebo jeho náhledu. Nic do clusteru nezapisují. Výchozí interval je 60 sekund, u TOTA a po chybě 120 sekund. Při výpadku zůstávají poslední dostupná data v paměti až do vypršení stáří spotu.
+
+| Aktivita | Zdroj a omezení |
+|---|---|
+| SOTA | [SOTAwatch](https://api2.sota.org.uk/api/spots/100/all/all), posledních 100 hlášení |
+| TOTA | [WWTOTA](https://wwtota.com/cluster/?lang=cs), veřejná HTML tabulka. Změny stránky mohou přerušit načítání. |
+| BOTA | [WWBOTA](https://api.wwbota.net/), Bunkers on the Air |
+| GMA | [SpottedHam](https://www.spottedham.com/ham-radio-spot-feed-api.php), hledání GMA nebo CQGMA v komentářích posledních 200 DX hlášení. Pokrytí je částečné. |
+| POTA | [Parks on the Air](https://api.pota.app/spot/activator) |
+
+Vlajky pocházejí z [flag-icons](https://github.com/lipis/flag-icons) 7.3.2. Licence MIT je přiložena u obrázků v clock.py.
 
 ## Mapová data
 

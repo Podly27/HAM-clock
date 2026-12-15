@@ -190,3 +190,82 @@ class CallsignTests(unittest.TestCase):
         self.assertEqual(view.draft, "A" * clock.CALL_LIMIT)
         clock.Clock.type_call(view, "back")
         self.assertEqual(len(view.draft), clock.CALL_LIMIT - 1)
+
+
+class ClusterTests(unittest.TestCase):
+    def test_sota(self):
+        rows = clock.parse_spots(
+            "SOTA",
+            clock.json.dumps(
+                [
+                    {
+                        "timeStamp": "2026-03-10T12:15:00Z",
+                        "activatorCallsign": "DL/OK1ABC/P",
+                        "summitCode": "DM/TH-001",
+                        "frequency": 14.285,
+                        "mode": "ssb",
+                    }
+                ]
+            ),
+        )
+        self.assertEqual(
+            (rows[0].mhz, rows[0].country, rows[0].mode), ("14.285", "DE", "SSB")
+        )
+
+    def test_tota(self):
+        html = 'TOTA ref<tr data-spot-id="10" class="spot-live"><td>10.03.2026 12:15</td><td><strong>OK1ABC</strong></td><td>OKR-1234</td><td>7157.000 <strong>SSB</strong></td><td>SSB</td></tr>'
+        spot = clock.parse_spots("TOTA", html)[0]
+        self.assertEqual((spot.mhz, spot.country), ("7.157", "CZ"))
+        self.assertFalse(spot.qrt)
+        self.assertTrue(
+            clock.parse_spots("TOTA", html.replace("spot-live", "spot-qrt"))[0].qrt
+        )
+
+    def test_pota(self):
+        spot = clock.parse_spots(
+            "POTA",
+            '[{"spotTime":"2026-03-10T10:00:00","activator":"OK1ABC","frequency":"14074","mode":"FT8","reference":"PL-1234"}]',
+        )[0]
+        self.assertEqual((spot.country, spot.mhz), ("PL", "14.074"))
+
+    def test_bota_qrt(self):
+        stop = clock.parse_spots(
+            "BOTA",
+            '[{"type":"QRT","time":"2026-03-10T10:00:00Z","call":"G1ABC","freq":7.1,"mode":"SSB","references":[{"reference":"B/G-0001"}]}]',
+        )[0]
+        earlier = stop._replace(stamp=stop.stamp - 90, qrt=False)
+        self.assertEqual(list(clock.visible_spots([earlier, stop], stop.stamp)), [])
+        self.assertEqual(list(clock.visible_spots([earlier], stop.stamp + 7200)), [])
+
+    def test_gma_only(self):
+        sample = {
+            "callsign": "DL1ABC",
+            "frequency_mhz": 7.032,
+            "mode": "CW",
+            "comment": "GMA DA/AB-123",
+            "spotted_utc": "2026-03-10T11:00:00Z",
+        }
+        rows = clock.parse_spots(
+            "GMA", clock.json.dumps({"spots": [sample, dict(sample, comment="SIGMA")]})
+        )
+        self.assertEqual([r.ref for r in rows], ["DA/AB-123"])
+
+    def test_filter(self):
+        filters = {"BAND": {"20 m", "40 m"}, "MODE": {"DATA", "CW"}}
+        spot = clock.Spot(0, "POTA", "OK1ABC", "", "14.074", "FT8", "CZ", False)
+        for mode in ["FT8", "FT4", "RTTY", "PSK31", "CW"]:
+            self.assertTrue(clock.passes_filter(spot._replace(mode=mode), filters))
+        self.assertFalse(clock.passes_filter(spot._replace(mode="USB"), filters))
+        self.assertFalse(clock.passes_filter(spot._replace(mhz="21.074"), filters))
+        self.assertEqual(clock.mode_group("LSB"), "SSB")
+        self.assertEqual(clock.mode_group("D-STAR"), "DV")
+        self.assertEqual(clock.band_group("145.5"), "2 m")
+        self.assertEqual(clock.band_group("433.5"), "70 cm")
+
+    def test_failed_source_keeps_cache(self):
+        feed = clock.Cluster()
+        feed.rows["TOTA"] = ["old"]
+        feed.inbox.put(("TOTA", None))
+        feed.poll(set())
+        self.assertIn("TOTA", feed.errors)
+        self.assertEqual(feed.rows["TOTA"], ["old"])
