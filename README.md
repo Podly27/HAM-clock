@@ -38,7 +38,8 @@ Klepnutím na náhled otevřete obrázek v rozlišení 800 × 480. Časy a spoty
     <td align="center"><a href="docs/skins/iss.png"><img src="docs/skins/iss.png" width="300" alt="ISS · Přelet"></a><br><b>ISS · Přelet</b></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><a href="docs/skins/weather.png"><img src="docs/skins/weather.png" width="300" alt="Počasí pro Prahu"></a><br><b>Počasí</b></td>
+    <td align="center"><a href="docs/skins/weather.png"><img src="docs/skins/weather.png" width="300" alt="Počasí pro Prahu"></a><br><b>Počasí</b></td>
+    <td align="center"><a href="docs/skins/camera.png"><img src="docs/skins/camera.png" width="300" alt="Webkamera ČHMÚ v Chebu"></a><br><b>Webkamera</b> · <a href="https://produkty.chmi.cz/webkamery/">ČHMÚ, Cheb</a></td>
   </tr>
 </table>
 
