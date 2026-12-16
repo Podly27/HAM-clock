@@ -186,12 +186,13 @@ class SkinTests(unittest.TestCase):
 
     @patch("clock.random.choice")
     def test_rotation_requires_configuration(self, choice):
-        view = Mock(locator="", weather=Mock(place=None))
+        view = Mock(locator="", weather=Mock(place=None), camera=Mock(choice=None))
         clock.Clock.random_skin(view, "cw")
         options = choice.call_args.args[0]
-        self.assertFalse({"cw", "iss", "weather"} & set(options))
+        self.assertFalse({"cw", "iss", "weather", "camera"} & set(options))
         view.locator = "JO70"
         view.weather.place = {"name": "Praha"}
+        view.camera.choice = {"file": "cheb"}
         clock.Clock.random_skin(view, "cw")
         self.assertEqual(set(choice.call_args.args[0]), set(clock.SKINS) - {"cw"})
 
@@ -413,3 +414,48 @@ class WeatherTests(unittest.TestCase):
             self.assertTrue(feed.failed)
             self.assertEqual(feed.data["hours"], [1])
             self.assertIn("lat=50.1235&lon=14.2346", request.call_args.args[0])
+
+
+class CameraTests(unittest.TestCase):
+    first = dict(name="Příklad", file="first", lat=50, lon=14, smer="S", vyska="500")
+    second = dict(first, file="second", lat=50.1)
+
+    def test_distance_and_search(self):
+        self.assertEqual(
+            clock.simple_name("Praha-Libuš"), clock.simple_name("PRAHA LIBUS")
+        )
+        found = clock.nearby(
+            self.first, [dict(self.first, lat=52), self.second, self.first]
+        )
+        self.assertEqual([x["file"] for x in found], ["first", "second"])
+        self.assertAlmostEqual(found[1]["km"], 11.12, places=2)
+        with self.assertRaises(ValueError):
+            clock.station(dict(self.first, file="../invalid"))
+
+    def test_independent_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [Path(d) / f"{i}.json" for i in range(2)]
+            for path, cam in zip(paths, [self.first, self.second]):
+                clock.Camera(path).choose(cam)
+            self.assertEqual(
+                [clock.Camera(p).choice["file"] for p in paths], ["first", "second"]
+            )
+            config = Path(d) / "layout.json"
+            slots = [["camera", False, 1], ["cluster", False, 0], ["UTC", True, 2]]
+            config.write_text(clock.json.dumps(dict(count=3, slots=slots)))
+            self.assertEqual(clock.load_layout(config)[1][:3], slots)
+
+    def test_late_frame(self):
+        with tempfile.TemporaryDirectory() as d:
+            cam = clock.Camera(Path(d) / "camera.json")
+            cam.choose(self.first)
+            cam.choose(self.second)
+            cam.inbox.put(("first", (b"old", 123, "gif")))
+            cam.poll(False)
+            self.assertIsNone(cam.frame)
+            cam.inbox.put(("second", (b"fresh", 456, "gif")))
+            cam.poll(False)
+            cam.inbox.put(("second", None))
+            cam.poll(False)
+            self.assertTrue(cam.failed)
+            self.assertEqual(cam.frame[0], b"fresh")

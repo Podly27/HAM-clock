@@ -50,7 +50,7 @@ Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spus
 
 ```sh
 sudo apt update
-sudo apt install -y python3-tk fonts-dejavu-core tzdata
+sudo apt install -y python3-tk python3-pil fonts-dejavu-core tzdata
 sh install.sh
 python3 "$HOME/.local/share/ham-clock/clock.py"
 ```
@@ -77,7 +77,7 @@ V hlavní nabídce klepněte na **Moje značka**. Na dotykové klávesnici zadej
 
 Ve **Vzhled → Skiny** přepínejte šipkami mezi živými náhledy. Pro pevnou volbu klepněte na **Použít skin**.
 
-Tlačítko **Náhodný** ihned vybere skin a každou minutu ho vymění za jiný. ISS a Počasí se zapojí až po nastavení lokátoru nebo místa. Během práce v nabídce se skiny nemění. Po návratu na hlavní obrazovku začne nová minuta. Režim se zachová po restartu. Tlačítko **Zastavit** ponechá aktuální skin. Střídání ukončíte i volbou konkrétního skinu nebo klasického rozložení.
+Tlačítko **Náhodný** ihned vybere skin a každou minutu ho vymění za jiný. ISS, Počasí a Webkamera se zapojí až po nastavení lokátoru, místa nebo kamery. Během práce v nabídce se skiny nemění. Po návratu na hlavní obrazovku začne nová minuta. Režim se zachová po restartu. Tlačítko **Zastavit** ponechá aktuální skin. Střídání ukončíte i volbou konkrétního skinu nebo klasického rozložení.
 
 Každý skin zobrazuje místní čas a datum nahoře a UTC s vlastním datem dole.
 
@@ -92,7 +92,7 @@ Spektrum a stupnice jsou dekorativní. Aktivní skin se ukládá do `~/.config/h
 
 Volba **Vzhled → Klasické** umožňuje zobrazit 2 až 8 oken. Pro návrat ze skinu klepněte na zvýrazněný počet oken. Původní pásma, barvy a typy ciferníků se zachovají. Na začátku je vlevo New York a vpravo UTC.
 
-Klepnutím na libovolné spodní okno otevřete mapu a nastavení daného okna.
+Klepněte na spodní okno a vyberte **Hodiny**, **Cluster** nebo **Webkamera**. Každé okno má vlastní nastavení. Po klepnutí na **Hodiny** se otevře mapa.
 
 - **Místní** a **UTC** nastaví čas přímo.
 - Na mapě klepněte na oblast a vyberte město. První zvýrazněná volba odpovídá pásmu v místě dotyku, pokud je dostupné. Následují blízká města. Mapa je orientační, zejména u hranic a ostrovů. Přesné posuny včetně letního času počítá systémová databáze IANA.
@@ -128,6 +128,17 @@ Instalovaná kopie po startu a každou hodinu kontroluje clock.py ve větvi main
 
 Při vývoji spouštějte `python3 clock.py` přímo z repozitáře, kde jsou automatické aktualizace vypnuté. Při vydání zvyšte VERSION v clock.py. Nové závislosti a změny instalátoru je třeba instalovat ručně.
 
+## Webkamera
+
+- Pro samostatný skin zvolte **Vzhled → Skiny → Webkamera → Použít skin**. Klepnutím na snímek se vrátíte k hledání.
+- V klasickém zobrazení klepněte na konkrétní okno a vyberte **Webkamera**. Do každého okna lze přiřadit jinou kameru. Výběr samostatného skinu tím nezměníte.
+
+Napište bez diakritiky název stanoviště nebo obce a klepněte na **Vyhledat**. Stanoviště s označením ČHMÚ můžete vybrat rovnou. Klepnutím na obec zobrazíte kamery do 100 km vzdušnou čarou od jejího středu seřazené podle vzdálenosti. Zkratka za názvem udává směr pohledu. Například S znamená sever a VSV východoseverovýchod.
+
+Hodiny používají [katalog webkamer ČHMÚ](https://produkty.chmi.cz/webkamery/) v Česku. Název místa vyhledávají přes [Open-Meteo a GeoNames](https://open-meteo.com/en/docs/geocoding-api). API klíč nepotřebujete. Nastavení se ukládá do souborů `camera.json` a `camera-1.json` až `camera-8.json` v adresáři `~/.config/ham-clock`.
+
+Hodiny kontrolují snímek viditelné kamery každých pět minut. Čas udává poslední změnu souboru na serveru v časovém pásmu Raspberry Pi. Při výpadku nebo stáří přes 20 minut se zobrazí upozornění. Bez knihovny Pillow či GdkPixbuf se použije zmenšený GIF náhled, který může být starší. Pro plné rozlišení na starších instalacích lze doinstalovat `sudo apt install python3-pil` a znovu spustit hodiny.
+
 ## Počasí
 
 V nabídce **Vzhled → Skiny → Počasí** klepněte na **Použít skin**. Zadejte alespoň dvě písmena názvu místa bez diakritiky, klepněte na **Vyhledat** a vyberte výsledek podle oblasti, země a souřadnic. Klepnutím na předpověď můžete místo později změnit. **Zrušit** zachová původní volbu.
@@ -160,7 +171,7 @@ Výpočty probíhají na Raspberry Pi pomocí kódu [python-sgp4 2.27](https://p
 
 ## Outdoor cluster
 
-V klasickém rozložení klepněte na spodní okno a pod mapou zvolte **Cluster**. Pro návrat k hodinám klepněte na cluster a vyberte UTC, místní čas nebo město na mapě.
+V klasickém rozložení klepněte na spodní okno a zvolte **Cluster**. Pro návrat k hodinám klepněte na cluster, zvolte **Hodiny** a vyberte UTC, místní čas nebo město na mapě.
 
 Ve **Vzhled → Skiny** je společný **Outdoor** s ilustrací tábořiště a pět samostatných skinů pro SOTA (vrchol), TOTA (rozhledna), BOTA (bunkr), GMA (horská anténa) a POTA (park). Zůstává místní čas, UTC, datum a případná vlastní značka.
 

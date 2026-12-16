@@ -5,6 +5,8 @@ from html import unescape
 from typing import NamedTuple
 from urllib.request import Request
 import ast
+import io
+import unicodedata
 from urllib.parse import urlencode
 from urllib.error import HTTPError
 from email.utils import parsedate_to_datetime
@@ -31,7 +33,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 10, 1)
+VERSION = (1, 11, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -969,6 +971,167 @@ class Weather:
         return [v for v in self.data.get("hours", []) if v["stamp"] + 3600 > stamp][:6]
 
 
+SKINS["camera"] = ("Webkamera", "#061829", "#143345", "#82e1ed", "#ffd174", "camera")
+CAMERA_FILE = CONFIG.with_name("camera.json")
+CHMI = "https://produkty.chmi.cz/webkamery/input_data/"
+
+
+def station(raw):
+    key = raw["file"]
+    lat, lon = float(raw["lat"]), float(raw["lon"])
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", key) or not (
+        -90 <= lat <= 90 and -180 <= lon <= 180
+    ):
+        raise ValueError("Invalid camera")
+    return dict(
+        file=key,
+        lat=lat,
+        lon=lon,
+        name=str(raw["name"])[:70],
+        smer=str(raw.get("smer", ""))[:12],
+        vyska=str(raw.get("vyska", ""))[:10],
+    )
+
+
+def camera_catalog():
+    raw, _ = weather_request(CHMI + "webcams.json")
+    stations = []
+    for item in raw:
+        try:
+            stations.append(station(item))
+        except (ValueError, TypeError, KeyError):
+            continue
+    if not stations:
+        raise ValueError("Empty camera list")
+    return stations
+
+
+def simple_name(text):
+    return "".join(
+        c for c in unicodedata.normalize("NFD", text.casefold()) if c.isalnum()
+    )
+
+
+def nearby(place, stations):
+    result = []
+    lat = math.radians(place["lat"])
+    for cam in stations:
+        other = math.radians(cam["lat"])
+        delta = math.radians(cam["lon"] - place["lon"])
+        a = (
+            math.sin((other - lat) / 2) ** 2
+            + math.cos(lat) * math.cos(other) * math.sin(delta / 2) ** 2
+        )
+        km = 12742 * math.asin(math.sqrt(min(1, a)))
+        if km <= 100:
+            result.append(dict(cam, km=km))
+    return sorted(result, key=lambda c: c["km"])
+
+
+def camera_frame(key):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", key):
+        raise ValueError("Invalid camera")
+
+    def download(suffix):
+        with urlopen(
+            Request(
+                CHMI + "kam/" + suffix,
+                headers={"User-Agent": "HAM-clock/1.11 github.com/Podly27/HAM-clock"},
+            ),
+            timeout=14,
+        ) as response:
+            raw = response.read(8000001)
+            if len(raw) > 8000000:
+                raise ValueError("Large camera frame")
+            stamp = response.headers.get("Last-Modified")
+            return raw, parsedate_to_datetime(stamp).timestamp() if stamp else None
+
+    try:
+        from PIL import Image
+    except ImportError:
+        try:
+            from gi.repository import GdkPixbuf
+        except ImportError:
+            raw, stamp = download("thumbs/" + key + ".gif")
+            if (
+                not raw.startswith(b"GIF")
+                or len(raw) < 10
+                or max(int.from_bytes(raw[i : i + 2], "little") for i in (6, 8)) > 640
+            ):
+                raise ValueError("Invalid thumbnail")
+            return raw, stamp, "gif"
+        raw, stamp = download(key + ".jpg")
+        loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+        loader.connect(
+            "size-prepared",
+            lambda obj, w, h: obj.set_size(
+                max(1, round(w * min(568 / w, 352 / h))),
+                max(1, round(h * min(568 / w, 352 / h))),
+            ),
+        )
+        loader.write(raw)
+        loader.close()
+        ok, png = loader.get_pixbuf().save_to_bufferv("png", [], [])
+        if not ok:
+            raise ValueError("JPEG decoding failed")
+        return bytes(png), stamp, "png"
+    raw, stamp = download(key + ".jpg")
+    with Image.open(io.BytesIO(raw), formats=["JPEG"]) as pic:
+        if pic.width * pic.height > 25000000:
+            raise ValueError("Image too large")
+        pic.thumbnail((568, 352))
+        buf = io.BytesIO()
+        pic.convert("RGB").save(buf, "PPM")
+        return buf.getvalue(), stamp, "PPM"
+
+
+class Camera:
+    def __init__(self, path=CAMERA_FILE):
+        self.path = path
+        self.choice = None
+        self.frame = None
+        self.failed = self.pending = False
+        self.inbox = Queue()
+        self.due = 0
+        try:
+            self.choice = station(json.loads(path.read_text()))
+        except (ValueError, TypeError, KeyError, OSError):
+            pass
+
+    def choose(self, item):
+        choice = station(item)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(choice))
+        tmp.replace(self.path)
+        if choice != self.choice:
+            self.choice = choice
+            self.frame = None
+            self.failed = False
+            self.due = 0
+
+    def fetch(self, key):
+        try:
+            frame = camera_frame(key)
+        except Exception as error:
+            print("ČHMÚ", error, file=sys.stderr)
+            frame = None
+        self.inbox.put((key, frame))
+
+    def poll(self, active):
+        if not self.inbox.empty():
+            key, frame = self.inbox.get()
+            self.pending = False
+            if self.choice and key == self.choice["file"]:
+                self.failed = frame is None
+                if frame:
+                    self.frame = frame
+                self.due = monotonic() + (300 if frame else 90)
+        if active and self.choice and not self.pending and monotonic() >= self.due:
+            self.pending = True
+            Thread(target=self.fetch, args=(self.choice["file"],), daemon=True).start()
+
+
 def load_skin(path):
     try:
         key = path.read_text().strip()
@@ -1020,7 +1183,7 @@ def load_layout(path):
         if type(count) is not int or not 2 <= count <= 8:
             return 2, slots
         for i, (name, analog, color) in enumerate(data["slots"][:8]):
-            if name not in ("local", "cluster"):
+            if name not in ("local", "cluster", "camera"):
                 ZoneInfo(name)
             if type(analog) is bool and resolve_color(color) is not None:
                 slots[i] = [name, analog, color]
@@ -1039,6 +1202,8 @@ def rectangles(count):
 
 
 def city(name):
+    if name in ("camera", "cluster"):
+        return "Vyberte hodiny"
     return "Místní čas" if name == "local" else name.split("/")[-1].replace("_", " ")
 
 
@@ -1161,6 +1326,10 @@ class Clock:
         self.count, self.slots = load_layout(CONFIG)
         self.callsign = load_callsign(CALL_FILE)
         self.page_start = monotonic()
+        self.camera = Camera()
+        self.slot_cameras = [
+            Camera(CONFIG.with_name(f"camera-{i+1}.json")) for i in range(8)
+        ]
         self.weather = Weather()
         self.iss = ISSFeed()
         self.locator = load_locator(LOCATOR)
@@ -1302,7 +1471,9 @@ class Clock:
                 )
         self.box(558, 136, 224, 232, TILE)
         name, analog, _ = self.slots[self.index]
-        self.text(670, 160, city(name), 20, color, 212)
+        self.text(
+            670, 160, "Cluster" if name == "cluster" else city(name), 20, color, 212
+        )
         now = localize(
             datetime.now().astimezone(), "UTC" if name == "cluster" else name
         )
@@ -1495,6 +1666,7 @@ class Clock:
             key
             for key in SKINS
             if key != current
+            and (key != "camera" or self.camera.choice)
             and (key != "weather" or self.weather.place)
             and (key != "iss" or self.locator)
         ]
@@ -1550,12 +1722,16 @@ class Clock:
             77,
             "Použít skin",
             (
-                self.edit_place
-                if self.preview == "weather"
+                (lambda: self.edit_place(True))
+                if self.preview == "camera"
                 else (
-                    self.edit_locator
-                    if self.preview == "iss"
-                    else lambda: self.select_skin(self.preview)
+                    self.edit_place
+                    if self.preview == "weather"
+                    else (
+                        self.edit_locator
+                        if self.preview == "iss"
+                        else lambda: self.select_skin(self.preview)
+                    )
                 )
             ),
             "#146761",
@@ -2141,10 +2317,225 @@ class Clock:
             status = "Data nedostupná" if feed.failed else "Načítám data…"
         self.text(555, 457, status, 16, "#ff977e" if stale else WHITE, 455)
 
-    def edit_place(self):
+    def camera_results(self, query):
+        catalog = camera_catalog()
+        needle = simple_name(query)
+        direct = [
+            item for item in catalog if needle and needle in simple_name(item["name"])
+        ]
+        try:
+            places = search_places(query)
+        except Exception:
+            if not direct:
+                raise
+            places = []
+        return catalog, direct + places
+
+    def list_cameras(self, p):
+        if "file" in p:
+            try:
+                (
+                    self.camera
+                    if self.camera_slot is None
+                    else self.slot_cameras[self.camera_slot]
+                ).choose(p)
+            except OSError:
+                self.notice = "Kameru nelze uložit"
+                self.draw()
+                return
+            if self.camera_slot is None:
+                self.select_skin("camera")
+            else:
+                self.choose(0, "camera")
+            return
+        self.previous_list = (self.found, self.page)
+        self.found = nearby(p, self.catalog)
+        self.page = 0
+        self.search_hint = "Do 100 km není kamera ČHMÚ"
+        self.draw()
+
+    def previous_results(self):
+        if self.camera_search and self.previous_list is not None:
+            self.found, self.page = self.previous_list
+            self.previous_list = None
+            self.draw()
+        else:
+            self.show("place")
+
+    def camera_view(self, now):
+        if self.screen == "home":
+            self.hits.append((0, 120, 800, 360, lambda: self.edit_place(True)))
+        cam = self.camera
+        if not cam.choice:
+            self.text(400, 218, "Webkamery ČHMÚ", 34, ACCENT)
+            self.text(400, 293, "Vyhledejte kameru nebo obec v Česku", 24)
+            self.text(
+                400,
+                355,
+                "Po výběru obce se kamery seřadí podle vzdálenosti",
+                17,
+                "#b2cadb",
+            )
+            return
+        item = cam.choice
+        self.box(580, 126, 214, 348, "#102d40")
+        self.text(687, 156, "ČHMÚ", 18, ACCENT)
+        self.text(687, 202, item["name"], 24, WHITE, 202)
+        self.text(687, 241, f'{item["smer"]}  ·  {item["vyska"]} m', 17, "#c0d8e6", 194)
+        self.text(
+            687,
+            362,
+            now.astimezone(timezone.utc).strftime("%H:%M:%S UTC"),
+            19,
+            WHITE,
+            194,
+            True,
+        )
+        self.button(
+            588,
+            393,
+            198,
+            70,
+            "Změnit kameru",
+            lambda: self.edit_place(True) if self.screen == "home" else None,
+        )
+        self.camera_image(cam, 290, 300, 568, 352)
+        if not cam.frame:
+            return
+        data, stamp, fmt = cam.frame
+        late = cam.failed or (stamp and now.timestamp() - stamp > 1200)
+        self.text(
+            687,
+            286,
+            "Starší snímek" if late else "Náhled" if fmt == "gif" else "Snímek",
+            16,
+            "#ffbf77" if late else ACCENT,
+        )
+        label = (
+            datetime.fromtimestamp(stamp, timezone.utc)
+            .astimezone()
+            .strftime("%d. %m.  %H:%M")
+            if stamp
+            else "Čas neznámý"
+        )
+        self.text(687, 314, label, 19, WHITE, 193)
+
+    def slot_options(self):
+        name = self.slots[self.index][0]
+        self.text(400, 165, f"Obsah okna {self.index+1}", 24, ACCENT)
+        for i, (label, action, active) in enumerate(
+            (
+                (
+                    "Hodiny",
+                    lambda: self.show("map"),
+                    name not in ("camera", "cluster"),
+                ),
+                (
+                    "Cluster",
+                    lambda: (
+                        self.show("filters")
+                        if name == "cluster"
+                        else self.choose(0, "cluster")
+                    ),
+                    name == "cluster",
+                ),
+                (
+                    "Webkamera",
+                    lambda: self.edit_place(True, self.index),
+                    name == "camera",
+                ),
+            )
+        ):
+            self.button(
+                8 + 261 * i,
+                208,
+                261,
+                135,
+                label,
+                action,
+                "#146761" if active else TILE,
+                subtitle=(
+                    "Filtr aktivit"
+                    if active and i == 1
+                    else "Změnit kameru" if active and i == 2 else None
+                ),
+            )
+        if name == "cluster":
+            self.button(8, 365, 392, 100, "Vzhled a barvy", lambda: self.show("style"))
+            self.button(400, 365, 392, 100, "Zpět k hodinám", self.hide_menu)
+        else:
+            self.button(8, 365, 784, 100, "Zpět k hodinám", self.hide_menu)
+
+    def camera_image(self, cam, x, y, w, h):
+        if not cam.frame:
+            msg = (
+                "Vyberte kameru"
+                if not cam.choice
+                else "Kamera nedostupná" if cam.failed else "Načítám snímek…"
+            )
+            self.text(x, y, msg, 20, WHITE, w - 10)
+            return
+        data, stamp, fmt = cam.frame
+        size = (self.scale, w, h)
+        if getattr(cam, "raw", None) is not data or cam.size != size:
+            try:
+                photo = tk.PhotoImage(data=data, format=fmt)
+                ratio = min(
+                    w * self.scale / photo.width(), h * self.scale / photo.height()
+                )
+                n, d = max(
+                    ((int(ratio * d), d) for d in range(1, 17)),
+                    key=lambda pair: pair[0] / pair[1],
+                )
+                n = max(1, n)
+                if n != d:
+                    photo = photo.zoom(n, 1).subsample(d, 1).zoom(1, n).subsample(1, d)
+                cam.photo = photo
+                cam.size = size
+                cam.raw = data
+            except tk.TclError:
+                cam.frame = None
+                cam.failed = True
+                return
+        self.panel.create_image(*self.xy(x, y), image=cam.photo)
+
+    def camera_tile(self, i, now, x, y, w, h, ink):
+        cam = self.slot_cameras[i]
+        self.box(x + 3, y + 3, w - 6, h - 6, TILE, lambda: self.open_slot(i))
+        title = (
+            cam.choice["name"] + " · " + cam.choice["smer"]
+            if cam.choice
+            else "Webkamera"
+        )
+        self.text(x + w / 2, y + 18, title, 18, ink, w - 16)
+        self.camera_image(cam, x + w / 2, y + h / 2 + 3, w - 10, h - 62)
+        stamp = cam.frame[1] if cam.frame else None
+        label = (
+            datetime.fromtimestamp(stamp, timezone.utc).astimezone().strftime("%H:%M")
+            if stamp
+            else "—"
+        )
+        late = cam.failed or (stamp and now.timestamp() - stamp > 1200)
+        self.text(
+            x + w / 2,
+            y + h - 15,
+            "ČHMÚ  ·  " + ("Starší  " if late else "") + label,
+            14,
+            "#ffbf77" if late else WHITE,
+            w - 16,
+        )
+
+    def edit_place(self, camera=False, slot=None):
+        self.camera_search = camera
+        self.camera_slot = slot
+        self.previous_list = None
         self.place_return = self.screen
         self.draft = ""
-        self.search_hint = "Zadejte obec bez diakritiky"
+        self.search_hint = (
+            "Název kamery nebo obce v Česku"
+            if camera
+            else "Zadejte obec bez diakritiky"
+        )
         self.show("place")
 
     def place_keyboard(self):
@@ -2184,6 +2575,7 @@ class Clock:
         self.draw()
 
     def find_place(self):
+        camera = self.camera_search
         query = self.draft.strip()
         jobs = Queue()
         self.place_jobs = jobs
@@ -2194,7 +2586,7 @@ class Clock:
 
         def worker():
             try:
-                jobs.put(search_places(query))
+                jobs.put(self.camera_results(query) if camera else search_places(query))
             except Exception:
                 jobs.put(None)
 
@@ -2205,6 +2597,8 @@ class Clock:
                 self.root.after(150, finish)
                 return
             result = jobs.get()
+            if camera and result is not None:
+                self.catalog, result = result
             self.found = result or []
             self.search_hint = (
                 "Vyhledávání nedostupné"
@@ -2225,11 +2619,27 @@ class Clock:
                 124 + i * 70,
                 784,
                 70,
-                p["label"],
+                p["name"] + "  ·  " + p["smer"] if "file" in p else p["label"],
                 lambda choice=p: self.choose_place(choice),
-                subtitle=f"{p['lat']:.4f}°, {p['lon']:.4f}°   ·   {p['zone']}",
+                subtitle=(
+                    (
+                        "Kamera ČHMÚ · "
+                        + p["vyska"]
+                        + " m"
+                        + (f" · {p['km']:.1f} km" if "km" in p else "")
+                    )
+                    if "file" in p
+                    else f"{p['lat']:.4f}°,  {p['lon']:.4f}°   ·   {p['zone']}"
+                ),
             )
-        self.button(8, 406, 280, 70, "Upravit název", lambda: self.show("place"))
+        self.button(
+            8,
+            406,
+            280,
+            70,
+            "Zpět na obce" if self.previous_list is not None else "Upravit název",
+            self.previous_results,
+        )
         self.button(
             288,
             406,
@@ -2253,6 +2663,9 @@ class Clock:
         self.draw()
 
     def choose_place(self, p):
+        if self.camera_search:
+            self.list_cameras(p)
+            return
         try:
             self.weather.choose(p)
         except OSError:
@@ -2385,6 +2798,9 @@ class Clock:
         for y in (45, 59, 73):
             self.box(736, y, 38, 4, ink)
         self.box(0, 118, 800, 2, ink)
+        if design == "camera":
+            self.camera_view(now)
+            return
         if design == "weather":
             self.weather_view(now)
             return
@@ -2465,7 +2881,7 @@ class Clock:
 
     def open_slot(self, index):
         self.index = index
-        self.show("map")
+        self.show("slot")
 
     def tick(self):
         self.rotate_if_due()
@@ -2478,6 +2894,17 @@ class Clock:
                 (self.screen == "home" and self.skin in SOLAR_KEYS)
                 or (self.screen == "skins" and self.preview in SOLAR_KEYS)
             )
+            self.camera.poll(
+                (self.screen == "home" and self.skin == "camera")
+                or (self.screen == "skins" and self.preview == "camera")
+            )
+            for i, cam in enumerate(self.slot_cameras):
+                cam.poll(
+                    self.screen == "home"
+                    and not self.skin
+                    and i < self.count
+                    and self.slots[i][0] == "camera"
+                )
             self.weather.poll(
                 (self.screen == "home" and self.skin == "weather")
                 or (self.screen == "skins" and self.preview == "weather")
@@ -2530,6 +2957,8 @@ class Clock:
                 self.tile(i, now, *bounds)
         elif self.screen == "filters":
             self.filter_view()
+        elif self.screen == "slot":
+            self.slot_options()
         elif self.screen == "map":
             self.map_view()
         elif self.screen == "nearby":
@@ -2687,6 +3116,9 @@ class Clock:
 
     def tile(self, i, now, x, y, w, h):
         name, analog, color = self.slots[i]
+        if name == "camera":
+            self.camera_tile(i, now, x, y, w, h, resolve_color(color))
+            return
         if name == "cluster":
             ink = resolve_color(color)
             self.box(x + 3, y + 3, w - 6, h - 6, TILE, lambda: self.open_slot(i))
@@ -2795,15 +3227,14 @@ class Clock:
                 ("Místní", lambda: self.choose(0, "local")),
                 ("UTC", lambda: self.choose(0, "UTC")),
                 (
-                    ("Filtr aktivit", lambda: self.show("filters"))
-                    if self.slots[self.index][0] == "cluster"
-                    else ("Cluster", lambda: self.choose(0, "cluster"))
+                    ("Vzhled a barvy", lambda: self.show("style"))
+                    if self.slots[self.index][0] not in ("camera", "cluster")
+                    else ("New York", lambda: self.choose(0, "America/New_York"))
                 ),
-                ("Vzhled a barvy", lambda: self.show("style")),
-                ("Zpět", self.hide_menu),
+                ("Zpět", lambda: self.show("slot")),
             )
         ):
-            self.button(i * 160, 420, 160, 60, label, action)
+            self.button(i * 200, 420, 200, 60, label, action)
 
     def pick_zone(self, x, y):
         if not (0 <= x < 760 and 0 <= y < 300):
