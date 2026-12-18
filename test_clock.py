@@ -459,3 +459,44 @@ class CameraTests(unittest.TestCase):
             cam.poll(False)
             self.assertTrue(cam.failed)
             self.assertEqual(cam.frame[0], b"fresh")
+
+
+class SystemUpdateTests(unittest.TestCase):
+    @patch("clock.package_transaction")
+    def test_check_does_not_install(self, transaction):
+        events = clock.Queue()
+        transaction.side_effect = [([], False), (["sample;2;arm64;repo"], False)]
+        clock.system_worker(events, [])
+        self.assertEqual(
+            [c.args[0] for c in transaction.call_args_list],
+            ["RefreshCache", "GetUpdates"],
+        )
+        self.assertEqual(events.get()[0], "progress")
+        self.assertEqual(events.get(), ("ready", ["sample;2;arm64;repo"]))
+
+    @patch("clock.package_transaction")
+    def test_confirmed_install_trusted_only(self, transaction):
+        events = clock.Queue()
+        packages = ["sample;2;arm64;repo"]
+        transaction.return_value = ([], True)
+        clock.system_worker(events, packages)
+        self.assertEqual(
+            transaction.call_args.args[:2], ("UpdatePackages", ("(tas)", (2, packages)))
+        )
+        self.assertEqual(events.get(), ("done", True))
+
+    @patch("clock.package_transaction", side_effect=RuntimeError("offline"))
+    def test_check_failed(self, transaction):
+        events = clock.Queue()
+        clock.system_worker(events, [])
+        self.assertEqual(events.get(), ("error", "offline"))
+        transaction.assert_called_once()
+
+    @patch("clock.Thread")
+    def test_block_concurrent_install(self, thread):
+        view = Mock(system_busy=True)
+        clock.Clock.start_system(view, True)
+        view.system_busy = False
+        view.system_state = "idle"
+        clock.Clock.start_system(view, True)
+        thread.assert_not_called()

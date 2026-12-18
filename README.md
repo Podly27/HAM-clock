@@ -51,7 +51,7 @@ Rozbalte archiv na Raspberry Pi. Ve složce HAM-clock otevřete terminál a spus
 
 ```sh
 sudo apt update
-sudo apt install -y python3-tk python3-pil fonts-dejavu-core tzdata
+sudo apt install -y python3-tk python3-pil python3-gi packagekit fonts-dejavu-core tzdata
 sh install.sh
 python3 "$HOME/.local/share/ham-clock/clock.py"
 ```
@@ -116,6 +116,12 @@ Při první instalaci se aktuální jas nemění. Volby se ukládají do `~/.con
 - **Aktualizovat** okamžitě zkontroluje GitHub a při dostupnosti novější verze ji nainstaluje. Výsledek se zobrazí u tlačítka Aktualizovat.
 - **Zavřít hodiny** po potvrzení ukončí aplikaci a ponechá Raspberry Pi zapnuté. Při dalším přihlášení se hodiny opět spustí.
 - **Restartovat** a **Vypnout** vyžadují potvrzení. Volbou **Zrušit** se vrátíte k hodinám.
+
+## Aktualizace Raspberry Pi OS
+
+Klepněte na horní panel a uprostřed nabídky vyberte **Aktualizovat systém RPi**. Hodiny přes PackageKit obnoví seznam systémových balíčků. Pomocí tlačítek **Předchozí** a **Další** můžete seznam prohlédnout. **Nainstalovat vše** spustí instalaci všech nabídnutých aktualizací z důvěryhodných zdrojů. Tlačítko **Zrušit** se vrátí k hodinám bez instalace.
+
+Pokud systém požádá o ověření, použijte systémový dialog. Během instalace ponechte Raspberry Pi zapnuté. Ovládání nabídky je do dokončení zablokované. Restart se nabízí samostatně a vyžaduje potvrzení. Funkce aktualizuje balíčky stávajícího vydání systému. Pro aktualizaci samotných hodin slouží tlačítko **Aktualizovat** s číslem verze.
 
 ## Napájení Raspberry Pi
 

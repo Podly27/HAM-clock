@@ -5,6 +5,7 @@ from html import unescape
 from typing import NamedTuple
 from urllib.request import Request
 import ast
+import textwrap
 import io
 import unicodedata
 from urllib.parse import urlencode
@@ -33,7 +34,7 @@ import tkinter as tk
 from urllib.request import urlopen
 from tkinter.font import Font
 
-VERSION = (1, 11, 0)
+VERSION = (1, 12, 0)
 SOURCE = "https://raw.githubusercontent.com/Podly27/HAM-clock/main/clock.py"
 INSTALLED = Path.home() / ".local/share/ham-clock/clock.py"
 
@@ -1299,6 +1300,118 @@ class Backlight:
                 self.available = False
 
 
+def package_transaction(method, args, progress):
+    """Run one PackageKit operation on a private worker event loop."""
+    from gi.repository import Gio, GLib
+
+    service = "org.freedesktop.PackageKit"
+    interface = service + ".Transaction"
+    context = GLib.MainContext.new()
+    context.push_thread_default()
+    subscriptions = []
+    packages = {}
+    errors = []
+    finished = []
+    restarts = []
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+        def call(path, iface, name, params):
+            return bus.call_sync(
+                service,
+                path,
+                iface,
+                name,
+                params,
+                None,
+                Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
+                60000,
+                None,
+            )
+
+        path = call(
+            "/org/freedesktop/PackageKit", service, "CreateTransaction", None
+        ).unpack()[0]
+
+        def signal(bus, sender, path, iface, name, params, data):
+            values = params.unpack()
+            if name == "Finished":
+                finished.append(values[0])
+            elif name == "ErrorCode":
+                errors.append(values[1])
+            elif name == "RequireRestart":
+                restarts.append(values[0])
+            elif name in ("Package", "Packages"):
+                for info, pkg, _ in ([values] if name == "Package" else values[0]):
+                    if method == "GetUpdates":
+                        if info & 0xFFFF != 9:  # PK_INFO_ENUM_BLOCKED
+                            packages[pkg] = None
+                    else:
+                        progress(pkg.split(";")[0])
+            elif name == "PropertiesChanged":
+                percent = values[1].get("Percentage")
+                if percent is not None and 0 <= percent <= 100:
+                    progress(f"{percent} %")
+            elif name in ("Destroy", "NameOwnerChanged") and not finished:
+                finished.append(0)
+
+        for sender, iface, name, obj, arg in (
+            (service, None, None, path, None),
+            (
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                service,
+            ),
+        ):
+            subscriptions.append(
+                bus.signal_subscribe(
+                    sender,
+                    iface,
+                    name,
+                    obj,
+                    arg,
+                    Gio.DBusSignalFlags.NONE,
+                    signal,
+                    None,
+                )
+            )
+        call(path, interface, "SetHints", GLib.Variant("(as)", (["interactive=true"],)))
+        call(path, interface, method, GLib.Variant(*args))
+        while not finished:
+            context.iteration(True)
+        if errors or finished[0] != 1:
+            raise RuntimeError(errors[0] if errors else "PackageKit nedokončil operaci")
+        return list(packages), bool(restarts)
+    finally:
+        for ident in subscriptions:
+            bus.signal_unsubscribe(ident)
+        context.pop_thread_default()
+
+
+def system_worker(events, packages):
+    def progress(text):
+        events.put(("progress", text))
+
+    try:
+        if packages:
+            # PK_TRANSACTION_FLAG_ENUM_ONLY_TRUSTED, encoded as a bitfield.
+            _, restart = package_transaction(
+                "UpdatePackages", ("(tas)", (2, packages)), progress
+            )
+            events.put(("done", restart or Path("/run/reboot-required").exists()))
+        else:
+            package_transaction("RefreshCache", ("(b)", (True,)), progress)
+            progress("Zjišťuji dostupné balíčky…")
+            ids, _ = package_transaction("GetUpdates", ("(t)", (0,)), progress)
+            events.put(("ready", ids))
+    except ImportError:
+        events.put(("error", "Chybí python3-gi. Nainstalujte python3-gi a packagekit."))
+    except Exception as exc:
+        events.put(("error", " ".join(str(exc).split())[:190]))
+
+
 class Clock:
     def __init__(self, root):
         self.root = root
@@ -1319,6 +1432,9 @@ class Clock:
         self.dialog = self.checking = False
         self.results = Queue()
         self.timer = None
+        self.system_busy = False
+        self.system_packages = []
+        self.system_state = "idle"
         self.installed = Path(__file__).resolve() == INSTALLED
         self.update_status = ""
         self.version = "v" + ".".join(map(str, VERSION))
@@ -2986,30 +3102,37 @@ class Clock:
             self.locator_view()
         elif self.screen == "callsign":
             self.callsign_view()
+        elif self.screen == "system":
+            self.system_view()
         elif self.screen == "menu":
             actions = [
                 ("Vzhled", "appearance"),
                 ("Jas displeje", "brightness"),
-                ("Aktualizovat", "update"),
-                ("Restartovat", "reboot"),
-                ("Vypnout", "poweroff"),
-                ("Zavřít hodiny", "close"),
                 ("Moje značka", "callsign"),
+                ("Aktualizovat", "update"),
+                ("Aktualizovat systém RPi", "system"),
+                ("Zavřít hodiny", "close"),
+                ("Restartovat", "reboot"),
                 ("Zpět k hodinám", "home"),
+                ("Vypnout", "poweroff"),
             ]
             for i, (label, action) in enumerate(actions):
+                command = {
+                    "system": self.start_system,
+                    "update": self.manual_update,
+                }.get(action, lambda a=action: self.show(a))
                 self.button(
-                    8 + i % 2 * 392,
-                    126 + i // 2 * 87,
-                    392,
-                    87,
+                    7 + i % 3 * 262,
+                    126 + i // 3 * 116,
+                    262,
+                    116,
                     label,
+                    command,
                     (
-                        self.manual_update
-                        if action == "update"
-                        else lambda a=action: self.show(a)
+                        "#87394a"
+                        if action == "poweroff"
+                        else "#146761" if action == "system" else "#1b4058"
                     ),
-                    "#87394a" if action == "poweroff" else "#1b4058",
                     subtitle=(
                         (self.version + self.update_status)
                         if action == "update"
@@ -3259,6 +3382,8 @@ class Clock:
         self.show("nearby")
 
     def close(self):
+        if self.system_busy:
+            return
         self.light.boost_until = 0
         self.light.apply(datetime.now().hour)
         self.root.destroy()
@@ -3273,6 +3398,125 @@ class Clock:
         except (OSError, subprocess.SubprocessError) as error:
             print(error, file=sys.stderr)
             self.notice = "Příkaz se nezdařil"
+
+    def start_system(self, install=False):
+        if self.system_busy or (install and self.system_state != "confirm"):
+            return
+        self.system_busy = True
+        self.system_state = "install" if install else "check"
+        self.system_detail = "Čekám na systémovou službu…"
+        self.system_events = Queue()
+        self.show("system")
+        Thread(
+            target=system_worker,
+            args=(self.system_events, self.system_packages if install else []),
+            daemon=True,
+        ).start()
+        self.root.after(350, self.poll_system)
+
+    def poll_system(self):
+        while not self.system_events.empty():
+            state, data = self.system_events.get()
+            if state == "progress":
+                self.system_detail = data
+                continue
+            self.system_busy = False
+            if state == "ready":
+                self.system_packages = sorted(data)
+                self.system_offset = 0
+                self.system_state = "confirm" if data else "current"
+            elif state == "error":
+                self.system_state = "error"
+                self.system_detail = data
+            else:
+                self.system_state = "restart" if data else "done"
+        self.draw()
+        if self.system_busy:
+            self.root.after(350, self.poll_system)
+
+    def system_page(self, step):
+        self.system_offset = (self.system_offset + step) % (
+            (len(self.system_packages) + 3) // 4
+        )
+        self.draw()
+
+    def system_view(self):
+        state = self.system_state
+        if self.system_busy:
+            self.hits = []
+            self.text(
+                400,
+                200,
+                (
+                    "Instaluji systémové balíčky…"
+                    if state == "install"
+                    else "Kontroluji aktualizace systému…"
+                ),
+                28,
+            )
+            self.text(400, 282, self.system_detail, 24, ACCENT, 750)
+            self.text(
+                400,
+                380,
+                "Nevypínejte Raspberry Pi. Vyčkejte na dokončení.",
+                21,
+                "#ffd385",
+            )
+            return
+        if state == "confirm":
+            total = len(self.system_packages)
+            start = self.system_offset * 4
+            self.text(400, 150, f"Dostupné aktualizace systému ({total})", 24, ACCENT)
+            for i, pkg in enumerate(self.system_packages[start : start + 4]):
+                name, _, rest = pkg.partition(";")
+                self.text(
+                    400,
+                    191 + i * 32,
+                    name + "   " + rest.partition(";")[0],
+                    18,
+                    WHITE,
+                    750,
+                )
+            self.button(10, 307, 156, 62, "Předchozí", lambda: self.system_page(-1))
+            self.text(
+                400,
+                338,
+                f"{start+1}–{min(start+4,total)} z {total}  ·  Instalace všech balíčků",
+                17,
+                WHITE,
+                440,
+            )
+            self.button(634, 307, 156, 62, "Další", lambda: self.system_page(1))
+            self.button(10, 380, 350, 90, "Zrušit", self.hide_menu)
+            self.button(
+                360,
+                380,
+                430,
+                90,
+                "Nainstalovat vše",
+                lambda: self.start_system(True),
+                "#146761",
+            )
+            return
+        messages = {
+            "current": "Žádné dostupné aktualizace",
+            "error": "Aktualizace se nezdařila",
+            "done": "Aktualizace systému dokončena",
+            "restart": "Systém doporučuje restart",
+        }
+        self.text(
+            400, 184, messages[state], 28, ACCENT if state != "error" else "#ff9789"
+        )
+        if state == "error":
+            for i, line in enumerate(textwrap.wrap(self.system_detail, 53)[:4]):
+                self.text(400, 234 + 30 * i, line, 18, WHITE, 750)
+        else:
+            self.text(400, 276, "Raspberry Pi se automaticky nerestartuje.", 21)
+        self.button(10, 370, 380, 98, "Zpět k hodinám", self.hide_menu)
+        if state == "error":
+            self.button(390, 370, 400, 98, "Znovu zkontrolovat", self.start_system)
+        elif state in ("done", "restart"):
+            self.button(390, 370, 400, 98, "Restartovat", lambda: self.show("reboot"))
 
     def manual_update(self):
         if not self.installed:
